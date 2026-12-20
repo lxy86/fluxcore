@@ -1,3 +1,5 @@
+[English](README.md) | [中文](README.zh-CN.md)
+
 # fluxcore
 
 **CPU-first LLM inference engine.** GGUF loading, Qwen2/Qwen3/Llama dense and
@@ -279,7 +281,7 @@ from source (needs CMake + a C++17 compiler). Uninstall:
 | Platform | Kernels | Verification status |
 |---|---|---|
 | Linux x86_64 | AVX-512 VNNI / AVX2 / scalar | Measured on the benchmark VM (all numbers below) |
-| macOS arm64 (Apple Silicon) | NEON DotProd + I8MM | **Not yet run on real Mac hardware by the author.** Cross-compiled and linked as Mach-O arm64 (zig cc), kernel correctness verified under qemu-aarch64 (below); CI (`.github/workflows/ci.yml`, macos-14) builds + `ctest` + bench smoke on real Apple Silicon, and the release workflow runs the full test suite before packaging `fluxcore-macos-arm64` |
+| macOS arm64 (Apple Silicon) | NEON DotProd + I8MM | **Not yet run on real Mac hardware by the author.** Cross-compiled and linked as Mach-O arm64 (zig cc), kernel correctness verified under qemu-aarch64 (below); CI (`.github/workflows/ci.yml`, macos-15) builds + `ctest` + bench smoke on real Apple Silicon, and the release workflow runs the full test suite before packaging `fluxcore-macos-arm64` |
 | Linux aarch64 | NEON DotProd (+I8MM if present) / scalar | Cross-compiled (aarch64-linux-gnu), full `ctest` under qemu-aarch64 `-cpu max` (DotProd+I8MM), `-cpu cortex-a76` (DotProd only) and `-cpu cortex-a53` (scalar fallback) — correctness only; qemu timings are not performance numbers and none are quoted |
 | Other | scalar | Link stubs; GGUF dequantize fallback |
 
@@ -693,7 +695,7 @@ but has not been run against a real Qwen2-MoE GGUF yet.
       storage is saturated), two-layer lookahead
 - [x] ARM NEON kernels (DotProd GEMV/native/R16/compact/fused +
       I8MM `smmla` prefill tile, runtime detection) — qemu-verified
-      correctness, macos-14 CI; real-Mac performance numbers pending
+      correctness, macos-15 CI; real-Mac performance numbers pending
 - [ ] Metal and CUDA backends behind the same expert-streaming layer
 - [ ] NUMA-aware thread pool replacing OpenMP row parallelism
 - [x] Speculative decoding (prompt-lookup + draft-model, batched

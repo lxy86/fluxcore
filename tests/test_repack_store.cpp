@@ -16,7 +16,7 @@ static int failures = 0;
 #define CHECK(cond, msg)                                   \
   do {                                                     \
     if (!(cond)) {                                         \
-      std::printf("FAIL: %s\n", msg);                      \
+      std::printf("::error::FAIL: %s\n", msg);                      \
       ++failures;                                          \
     }                                                      \
   } while (0)
@@ -51,6 +51,7 @@ static std::vector<uint8_t> make_q6k(int rows, int cols, std::mt19937& rng) {
 }
 
 int main() {
+  std::printf("::notice::test_repack_store start\n");
   if (!cpu_has_fast_kernels()) {
     std::printf("skip: no AVX-512 VNNI\n");
     return 0;

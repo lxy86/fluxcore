@@ -17,7 +17,7 @@ static int failures = 0;
 #define CHECK(cond, msg)                                        \
   do {                                                          \
     if (!(cond)) {                                              \
-      std::cerr << "FAIL: " << msg << " (line " << __LINE__ << ")\n"; \
+      std::cerr << "::error::FAIL: " << msg << " (line " << __LINE__ << ")\n"; \
       ++failures;                                               \
     }                                                           \
   } while (0)
@@ -42,6 +42,7 @@ uint16_t f32_to_f16(float f) {
 }  // namespace
 
 int main() {
+  std::printf("::notice::test_gguf_tokenizer start\n");
   // Build a tiny GGUF v3: metadata + tokenizer vocab/merges + tensors
   // (F32 vector, Q8_0 matrix 64x2, Q4_K matrix 256x1).
   Writer w;

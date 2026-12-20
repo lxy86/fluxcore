@@ -17,12 +17,13 @@ static int failures = 0;
 #define CHECK(cond, msg)                                   \
   do {                                                     \
     if (!(cond)) {                                         \
-      std::printf("FAIL: %s\n", msg);                      \
+      std::printf("::error::FAIL: %s\n", msg);                      \
       ++failures;                                          \
     }                                                      \
   } while (0)
 
 int main() {
+  std::printf("::notice::test_moe start\n");
   // logits: expert 2 highest, then 0, then 3, then 1.
   float logits[4] = {1.f, 0.f, 2.f, 0.5f};
   std::vector<int> ids;

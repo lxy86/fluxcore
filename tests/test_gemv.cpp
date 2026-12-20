@@ -14,7 +14,7 @@ static int failures = 0;
 #define CHECK(cond, ...)                                   \
   do {                                                     \
     if (!(cond)) {                                         \
-      std::printf("FAIL %s:%d: ", __FILE__, __LINE__);     \
+      std::printf("::error::FAIL %s:%d: ", __FILE__, __LINE__);     \
       std::printf(__VA_ARGS__);                            \
       std::printf("\n");                                   \
       failures++;                                          \
@@ -75,7 +75,7 @@ static void run_case(int rows, int cols, uint32_t seed) {
 }
 
 int main() {
-  std::printf("cpu: avx2=%d vnni=%d neon=%d i8mm=%d best=%s\n", cpu_has_avx2(), cpu_has_vnni(), cpu_has_neon(), cpu_has_neon_i8mm(),
+  std::printf("::notice::cpu: avx2=%d vnni=%d neon=%d i8mm=%d best=%s\n", cpu_has_avx2(), cpu_has_vnni(), cpu_has_neon(), cpu_has_neon_i8mm(),
               kernel_name(best_kernel()));
   run_case(130, 512, 1);    // odd row count
   run_case(256, 1024, 2);   // bench gate shape
@@ -83,7 +83,7 @@ int main() {
   run_case(64, 96, 4);      // cols not multiple of 64 (odd block count)
   run_case(1, 32, 5);       // minimal
   if (failures) {
-    std::printf("%d FAILURES\n", failures);
+    std::printf("::error::%d FAILURES\n", failures);
     return 1;
   }
   std::printf("all tests passed\n");

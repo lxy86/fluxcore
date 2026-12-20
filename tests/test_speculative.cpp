@@ -30,7 +30,7 @@ static int failures = 0;
 #define CHECK(cond, ...)                                   \
   do {                                                     \
     if (!(cond)) {                                         \
-      std::printf("FAIL %s:%d: ", __FILE__, __LINE__);     \
+      std::printf("::error::FAIL %s:%d: ", __FILE__, __LINE__);     \
       std::printf(__VA_ARGS__);                            \
       std::printf("\n");                                   \
       failures++;                                          \
@@ -72,6 +72,7 @@ static void check_empirical(const SamplingDist& p, const SamplingDist& q,
 }
 
 int main(int argc, char** argv) {
+  std::printf("::notice::test_speculative start\n");
   // Periodic history: suffix "1 2 3" occurred before, followed by 4 5.
   check_draft({1, 2, 3, 4, 5, 1, 2, 3}, 4, 3, {4, 5, 1, 2}, "periodic");
   // Draft length cap.
@@ -189,14 +190,14 @@ int main(int argc, char** argv) {
     Model model;
     std::string err;
     if (!model.load(argv[1], err)) {
-      std::printf("FAIL load %s: %s\n", argv[1], err.c_str());
+      std::printf("::error::FAIL load %s: %s\n", argv[1], err.c_str());
       return 1;
     }
     Model draft;
     bool have_draft = false;
     if (argc > 2) {
       if (!draft.load(argv[2], err) || !model.check_draft(draft, err)) {
-        std::printf("FAIL draft %s: %s\n", argv[2], err.c_str());
+        std::printf("::error::FAIL draft %s: %s\n", argv[2], err.c_str());
         return 1;
       }
       have_draft = true;
@@ -245,7 +246,7 @@ int main(int argc, char** argv) {
       }
     }
   }
-  std::printf(failures ? "%d FAILURES\n" : "all speculative tests passed\n",
+  std::printf(failures ? "::error::%d FAILURES\n" : "all speculative tests passed\n",
               failures);
   return failures ? 1 : 0;
 }

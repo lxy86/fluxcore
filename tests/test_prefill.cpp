@@ -24,7 +24,7 @@ static int failures = 0;
 #define CHECK(cond, ...)                                   \
   do {                                                     \
     if (!(cond)) {                                         \
-      std::printf("FAIL %s:%d: ", __FILE__, __LINE__);     \
+      std::printf("::error::FAIL %s:%d: ", __FILE__, __LINE__);     \
       std::printf(__VA_ARGS__);                            \
       std::printf("\n");                                   \
       failures++;                                          \
@@ -104,7 +104,7 @@ static void model_case(const std::string& path) {
   Model model;
   std::string err;
   if (!model.load(path, err)) {
-    std::printf("FAIL model load: %s\n", err.c_str());
+    std::printf("::error::FAIL model load: %s\n", err.c_str());
     failures++;
     return;
   }
@@ -161,7 +161,7 @@ static void model_case(const std::string& path) {
 }
 
 int main(int argc, char** argv) {
-  std::printf("cpu: avx2=%d vnni=%d neon=%d i8mm=%d best=%s\n", cpu_has_avx2(), cpu_has_vnni(), cpu_has_neon(), cpu_has_neon_i8mm(),
+  std::printf("::notice::cpu: avx2=%d vnni=%d neon=%d i8mm=%d best=%s\n", cpu_has_avx2(), cpu_has_vnni(), cpu_has_neon(), cpu_has_neon_i8mm(),
               kernel_name(best_kernel()));
   // Shapes mirror Qwen2.5-0.5B projections (hidden 896, ff 4864, kv 128)
   // plus edge cases: T around the 16-token VNNI group boundary, odd rows,
@@ -177,7 +177,7 @@ int main(int argc, char** argv) {
   run_case(37, 32, 5, 19);
   if (argc > 1) model_case(argv[1]);
   if (failures) {
-    std::printf("%d FAILURES\n", failures);
+    std::printf("::error::%d FAILURES\n", failures);
     return 1;
   }
   std::printf("all tests passed\n");

@@ -1,0 +1,52 @@
+# Build + test on every push/PR. macos-14 is Apple Silicon (arm64):
+# this is where the NEON kernels get real-hardware coverage (ctest
+# includes NEON GEMV/GEMM vs scalar, native Q4_K/Q6_K, R16 + compact
+# repack and fused GEMV vs the native path). The bench step is a
+# smoke run only; CI timings are not performance claims.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  build:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-14]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install libomp (macOS)
+        if: runner.os == 'macOS'
+        run: brew install libomp || echo "::warning::brew install libomp failed; building without OpenMP"
+      - name: Configure
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=(-S . -B build -DCMAKE_BUILD_TYPE=Release -DFLUXCORE_NATIVE=OFF)
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            libomp_prefix="$(brew --prefix libomp 2>/dev/null || true)"
+            if [ -n "$libomp_prefix" ] && [ -f "$libomp_prefix/lib/libomp.dylib" ]; then
+              args+=("-DOpenMP_CXX_FLAGS=-Xpreprocessor -fopenmp -I$libomp_prefix/include" "-DOpenMP_CXX_LIB_NAMES=omp" "-DOpenMP_omp_LIBRARY=$libomp_prefix/lib/libomp.dylib")
+            else
+              echo "::warning::libomp not found; building without OpenMP"
+            fi
+          fi
+          cmake "${args[@]}"
+      - name: Build
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = "macOS" ]; then jobs="$(sysctl -n hw.ncpu)"; else jobs="$(nproc)"; fi
+          cmake --build build -j "$jobs"
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+      - name: Bench smoke (kernel table only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          timeout 120 ./build/fluxcore-bench || true
+          ./build/fluxcore --version

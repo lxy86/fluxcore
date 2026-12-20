@@ -1,0 +1,100 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: ${{ matrix.asset }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            asset: fluxcore-linux-x86_64
+          - os: macos-14
+            asset: fluxcore-macos-arm64
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install libomp (macOS)
+        if: runner.os == 'macOS'
+        run: brew install libomp || echo "::warning::brew install libomp failed; building without OpenMP"
+      - name: Configure
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=(-S . -B build -DCMAKE_BUILD_TYPE=Release -DFLUXCORE_NATIVE=OFF)
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            args+=(-DFLUXCORE_STATIC=ON)
+          elif [ "$RUNNER_OS" = "macOS" ]; then
+            libomp_prefix="$(brew --prefix libomp 2>/dev/null || true)"
+            if [ -n "$libomp_prefix" ] && [ -f "$libomp_prefix/lib/libomp.dylib" ]; then
+              args+=("-DOpenMP_CXX_FLAGS=-Xpreprocessor -fopenmp -I$libomp_prefix/include" "-DOpenMP_CXX_LIB_NAMES=omp" "-DOpenMP_omp_LIBRARY=$libomp_prefix/lib/libomp.dylib")
+            else
+              echo "::warning::libomp not found; building without OpenMP"
+            fi
+          fi
+          cmake "${args[@]}"
+      - name: Build
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$RUNNER_OS" = "macOS" ]; then jobs="$(sysctl -n hw.ncpu)"; else jobs="$(nproc)"; fi
+          cmake --build build --target fluxcore-cli -j "$jobs"
+      - name: Test
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake --build build -j "$( [ "$RUNNER_OS" = "macOS" ] && sysctl -n hw.ncpu || nproc )"
+          ctest --test-dir build --output-on-failure
+      - name: Smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./build/fluxcore --version || ./build/fluxcore | head -n 1
+          if [ "$RUNNER_OS" = "macOS" ]; then otool -L ./build/fluxcore; else ldd ./build/fluxcore; fi
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="dist-stage"
+          mkdir -p "$stage" dist
+          cp build/fluxcore "$stage/fluxcore"
+          cp LICENSE "$stage/LICENSE"
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            libomp="$(otool -L "$stage/fluxcore" | awk '/libomp\.dylib/ {print $1; exit}')"
+            if [ -n "$libomp" ]; then
+              cp "$libomp" "$stage/libomp.dylib"
+              chmod u+w "$stage/libomp.dylib"
+              install_name_tool -id @executable_path/libomp.dylib "$stage/libomp.dylib"
+              install_name_tool -change "$libomp" @executable_path/libomp.dylib "$stage/fluxcore"
+              codesign --force --sign - "$stage/libomp.dylib"
+              codesign --force --sign - "$stage/fluxcore"
+            fi
+            strip "$stage/fluxcore" || true
+            codesign --force --sign - "$stage/fluxcore" || true
+          else
+            strip "$stage/fluxcore"
+          fi
+          tar -czf "dist/${{ matrix.asset }}.tar.gz" -C "$stage" .
+          cd dist
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "${{ matrix.asset }}.tar.gz" > "${{ matrix.asset }}.tar.gz.sha256"
+          else
+            shasum -a 256 "${{ matrix.asset }}.tar.gz" > "${{ matrix.asset }}.tar.gz.sha256"
+          fi
+          ls -lh
+          cat "${{ matrix.asset }}.tar.gz.sha256"
+      - name: Upload to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/${{ matrix.asset }}.tar.gz
+            dist/${{ matrix.asset }}.tar.gz.sha256
+          fail_on_unmatched_files: true

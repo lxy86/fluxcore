@@ -6,6 +6,7 @@
 #include "fluxcore/model.h"
 #include "fluxcore/expert_cache.h"
 #include <sys/mman.h>
+#include <unistd.h>
 #include <cstring>
 #include "fluxcore/gguf.h"
 #include <cstdint>
@@ -197,7 +198,7 @@ int main() {
   // Zero-copy residency: LRU hot set bounded by budget, strict mode
   // DONTNEEDs evicted pages (re-fault returns file contents intact).
   {
-    const size_t page = 4096;
+    const size_t page = (size_t)sysconf(_SC_PAGESIZE);  // 16K on Apple Silicon
     uint8_t* mem = (uint8_t*)mmap(nullptr, page * 8, PROT_READ | PROT_WRITE,
                                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     CHECK(mem != MAP_FAILED, "mmap test region");
@@ -223,7 +224,13 @@ int main() {
     strict.access_many({4}, {slices(4)});
     strict.access_many({5}, {slices(5)});  // evicts 4 with DONTNEED
     CHECK(!strict.is_hot(4) && strict.is_hot(5), "strict eviction");
+#if defined(__linux__)
+    // Linux MADV_DONTNEED drops anonymous pages immediately. Darwin's
+    // is advisory only (pages may stay resident with contents intact),
+    // so strict mode there is a hint, not a hard budget -- the LRU
+    // bookkeeping above is what we can assert portably.
     CHECK(mem[4 * page] == 0, "strict DONTNEED drops anon page");
+#endif
     munmap(mem, page * 8);
   }
 

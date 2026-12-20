@@ -141,6 +141,8 @@ class MarkovPredictor {
 // re-faults from the file; data is never lost because the mapping is
 // read-only and file-backed). Strict mode enforces a hard page-cache
 // budget at the cost of re-reads when RAM was actually available.
+// On macOS MADV_DONTNEED is advisory only, so strict mode there is a
+// stronger hint to the kernel rather than a hard budget.
 // Stats reuse CacheStats: hits = hot-set hits, demand_bytes = logical
 // bytes of hot-set misses (not necessarily disk reads in soft mode).
 struct ExpertSlices {

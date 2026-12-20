@@ -504,10 +504,12 @@ void gemm_neon_sdot(const MatrixView& W, const QuantizedActivationBatch& X,
 }
 
 #if defined(__clang__)
-#define FLUXCORE_I8MM_TARGET __attribute__((target("i8mm")))
+// Clang AArch64 target features need the "+" spelling; noinline keeps
+// the smmla body out of callers compiled without I8MM.
+#define FLUXCORE_I8MM_TARGET __attribute__((target("+i8mm"), noinline))
 #else
 #define FLUXCORE_I8MM_TARGET \
-  __attribute__((target("arch=armv8.2-a+dotprod+fp16+i8mm")))
+  __attribute__((target("arch=armv8.2-a+dotprod+fp16+i8mm"), noinline))
 #endif
 
 // I8MM GEMM tile: 2 rows x 2 tokens per smmla. Activations are
@@ -517,14 +519,16 @@ void gemm_neon_sdot(const MatrixView& W, const QuantizedActivationBatch& X,
 // weights load as two 8-byte row segments combined into one vector.
 // Integer dots are exact; float accumulation order over blocks
 // matches the scalar path (one FMA per block per output).
+// One row pair per call; the OpenMP loop lives in the caller because
+// clang's outlined parallel region does not inherit this function's
+// target feature (smmla then fails to select on Apple clang + libomp).
 FLUXCORE_I8MM_TARGET
 void gemm_neon_i8mm_tile(const MatrixView& W,
                          const QuantizedActivationBatch& X,
                          const int8_t* packed, float* Y, int y_stride,
-                         int nb) {
+                         int nb, int r0) {
   const int npairs = (X.T + 1) / 2;
-#pragma omp parallel for schedule(static) if ((size_t)W.rows * W.cols * X.T >= (1u << 21))
-  for (int r0 = 0; r0 < W.rows; r0 += 2) {
+  {
     int rows_here = std::min(2, W.rows - r0);
     const int8_t* w0 = W.w + (size_t)r0 * W.cols;
     const int8_t* w1 = rows_here > 1 ? w0 + W.cols : w0;
@@ -586,7 +590,9 @@ void gemm_neon(const MatrixView& W, const QuantizedActivationBatch& X,
         }
     }
   }
-  gemm_neon_i8mm_tile(W, X, packed.data(), Y, y_stride, nb);
+#pragma omp parallel for schedule(static) if ((size_t)W.rows * W.cols * X.T >= (1u << 21))
+  for (int r0 = 0; r0 < W.rows; r0 += 2)
+    gemm_neon_i8mm_tile(W, X, packed.data(), Y, y_stride, nb, r0);
 }
 
 // ---- GGUF fast path (native / R16 / compact / fused) ----

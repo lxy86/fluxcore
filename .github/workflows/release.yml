@@ -18,7 +18,7 @@ jobs:
         include:
           - os: ubuntu-latest
             asset: fluxcore-linux-x86_64
-          - os: macos-14
+          - os: macos-15
             asset: fluxcore-macos-arm64
     steps:
       - uses: actions/checkout@v4

@@ -74,10 +74,20 @@ bool is_space(uint32_t cp) {
   return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == 0x0b || cp == 0x0c;
 }
 
-// Qwen2 pre-tokenizer pattern, hand-rolled:
+// Pre-tokenizer patterns, hand-rolled. mode 0 = Qwen2:
 // (?i:'s|'t|'re|'ve|'m|'ll|'d) | [^\r\n\p{L}\p{N}]?\p{L}+ | \p{N}
 // | ?[^\s\p{L}\p{N}]+[\r\n]* | \s*[\r\n]+ | \s+(?!\S) | \s+
-std::vector<std::string> pretokenize(const std::string& text, bool llama_bpe = false) {
+// mode 1 = llama-bpe (digits grouped 1-3). mode 2 = GPT-4o/o200k
+// (llama.cpp "inkling2" for Muse Glimmer): case-split words
+// [^\r\n\p{L}\p{N}]?([\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*
+// [\p{Ll}\p{Lm}\p{Lo}\p{M}]+ | [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+
+// [\p{Ll}\p{Lm}\p{Lo}\p{M}]*) + optional contraction, \p{N}{1,3},
+// ?[^\s\p{L}\p{N}]+[\r\n/]*, whitespace as above. Case classes are
+// ASCII-exact; non-ASCII letters count as both upper and lower
+// (\p{Lo}/\p{Lm}/\p{M} behaviour), matching CJK text.
+std::vector<std::string> pretokenize(const std::string& text, int mode = 0) {
+  const bool llama_bpe = mode == 1;
+  const bool gpt4o = mode == 2;
   auto cps = utf8_decode(text);
   // byte offsets per codepoint
   std::vector<size_t> off(cps.size() + 1, 0);
@@ -103,21 +113,55 @@ std::vector<std::string> pretokenize(const std::string& text, bool llama_bpe = f
       }
       if (len) { out.push_back(slice(i, i + len)); i += len; continue; }
     }
-    // [^\r\n\p{L}\p{N}]?\p{L}+
+    // [^\r\n\p{L}\p{N}]?\p{L}+  (gpt4o: case-split, see header)
     {
       size_t j = i;
       if (!is_letter(cps[j]) && !is_digit(cps[j]) && cps[j] != '\r' && cps[j] != '\n' &&
           j + 1 < n && is_letter(cps[j + 1]))
         ++j;
       if (is_letter(cps[j])) {
-        while (j < n && is_letter(cps[j])) ++j;
+        if (!gpt4o) {
+          while (j < n && is_letter(cps[j])) ++j;
+        } else {
+          auto is_upper = [](uint32_t c) {
+            return (c >= 'A' && c <= 'Z') || (c >= 0x80 && is_letter(c));
+          };
+          auto is_lower = [](uint32_t c) {
+            return (c >= 'a' && c <= 'z') || (c >= 0x80 && is_letter(c));
+          };
+          // Alt 1: upper* lower+ ; alt 2: upper+ lower*. Regex order
+          // tries alt 1 first (greedy upper*, backtrack for lower+).
+          size_t k = j;
+          while (k < n && is_upper(cps[k])) ++k;
+          size_t m = k;
+          while (m < n && is_lower(cps[m]) && !(cps[m] >= 'A' && cps[m] <= 'Z')) ++m;
+          if (m > k) {
+            j = m;  // alt 1 matched (upper* may be empty)
+          } else {
+            // No lowercase tail: alt 2, upper+ (k > j here since the
+            // first letter is not lowercase-class).
+            j = k;
+          }
+          // Optional contraction suffix: (?i:'s|'t|'re|'ve|'m|'ll|'d)
+          if (j + 1 < n && cps[j] == '\'') {
+            uint32_t a = lower(cps[j + 1]);
+            size_t len = 0;
+            if (a == 's' || a == 't' || a == 'm' || a == 'd') len = 2;
+            else if (j + 2 < n) {
+              uint32_t b = lower(cps[j + 2]);
+              if ((a == 'r' && b == 'e') || (a == 'v' && b == 'e') ||
+                  (a == 'l' && b == 'l')) len = 3;
+            }
+            j += len;
+          }
+        }
         out.push_back(slice(i, j)); i = j; continue;
       }
     }
     // \p{N} single digit (Qwen) or \p{N}{1,3} (llama-bpe)
     if (is_digit(cps[i])) {
       size_t j = i + 1;
-      if (llama_bpe) while (j < n && j - i < 3 && is_digit(cps[j])) ++j;
+      if (llama_bpe || gpt4o) while (j < n && j - i < 3 && is_digit(cps[j])) ++j;
       out.push_back(slice(i, j)); i = j; continue;
     }
     // ?[^\s\p{L}\p{N}]+[\r\n]*
@@ -128,7 +172,8 @@ std::vector<std::string> pretokenize(const std::string& text, bool llama_bpe = f
         ++j;
       if (!is_space(cps[j]) && !is_letter(cps[j]) && !is_digit(cps[j])) {
         while (j < n && !is_space(cps[j]) && !is_letter(cps[j]) && !is_digit(cps[j])) ++j;
-        while (j < n && (cps[j] == '\r' || cps[j] == '\n')) ++j;
+        while (j < n && (cps[j] == '\r' || cps[j] == '\n' ||
+                         (gpt4o && cps[j] == '/'))) ++j;
         out.push_back(slice(i, j)); i = j; continue;
       }
     }
@@ -184,17 +229,32 @@ bool Tokenizer::load(const GgufFile& gguf, std::string& err) {
     std::sort(specials_.begin(), specials_.end(),
               [](auto& a, auto& b) { return a.first.size() > b.first.size(); });
   }
-  llama_bpe_ = gguf.meta_string("tokenizer.ggml.pre") == "llama-bpe";
+  {
+    std::string pre = gguf.meta_string("tokenizer.ggml.pre");
+    // llama.cpp maps inkling2 -> GPT-4o pre-tokenizer + ignore_merges.
+    pre_mode_ = pre == "llama-bpe" ? 1
+                : (pre == "inkling2" || pre == "gpt-4o") ? 2 : 0;
+  }
   bos_ = (int)gguf.meta_int("tokenizer.ggml.bos_token_id", -1);
+  add_bos_ = gguf.meta_int("tokenizer.ggml.add_bos_token", 0) != 0;
   eos_ = (int)gguf.meta_int("tokenizer.ggml.eos_token_id", -1);
   return true;
 }
 
-std::vector<int> Tokenizer::encode(const std::string& text) const {
+std::vector<int> Tokenizer::encode(const std::string& text,
+                                   bool add_special) const {
   std::vector<int> out;
   size_t pos = 0;
   auto encode_plain = [&](const std::string& chunk) {
-    for (auto& piece : pretokenize(chunk, llama_bpe_)) {
+    for (auto& piece : pretokenize(chunk, pre_mode_)) {
+      // ignore_merges (inkling2): a whole pre-token that is itself a
+      // vocab token is emitted as one symbol, skipping BPE merges.
+      if (pre_mode_ == 2) {
+        std::string mapped;
+        for (uint8_t b : piece) append_utf8(mapped, byte_map().byte_to_cp[b]);
+        auto wit = id_of_.find(mapped);
+        if (wit != id_of_.end()) { out.push_back(wit->second); continue; }
+      }
       // bytes -> unicode-mapped symbols
       std::vector<std::string> syms;
       for (uint8_t b : piece) {
@@ -255,6 +315,9 @@ std::vector<int> Tokenizer::encode(const std::string& text) const {
     out.push_back(best_id);
     pos = best_pos + best_len;
   }
+  if (add_special && add_bos_ && bos_ >= 0 &&
+      (out.empty() || out[0] != bos_))
+    out.insert(out.begin(), bos_);
   return out;
 }
 

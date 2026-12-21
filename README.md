@@ -2,7 +2,7 @@
 
 # fluxcore
 
-**CPU-first LLM inference engine.** GGUF loading, Qwen2/Qwen3/Llama dense and
+**CPU-first LLM inference engine.** GGUF loading, Qwen2/Qwen3/Llama/Muse Glimmer dense and
 OLMoE / Qwen2-MoE / Qwen3-MoE runners (RMSNorm, RoPE, GQA + KV cache,
 SwiGLU, top-k router, shared expert), byte-level BPE tokenizer, chat
 templates, and an OpenAI-compatible HTTP API — all on int8
@@ -53,7 +53,7 @@ the design target.
 | CPU int8 kernel | generic path | **AVX-512 VNNI `vpdpbusd`** (x86_64) / **NEON `sdot`+`smmla`** (aarch64) GEMV + batched GEMM prefill, AVX2 sign-trick, scalar reference |
 | Expert streaming | SSD streaming | **zero-copy mmap compute** + madvise LRU hot set + Markov prefetch; R16 repacked resident weights, fused multi-expert GEMV |
 | Model formats | GGUF (supported families) | GGUF v2/v3: F32/F16/BF16/Q8_0/Q4_K/Q6_K/Q4_0/Q5_0 |
-| Architectures | popular open-weight families | Qwen2 / Qwen3 / Llama dense, OLMoE / Qwen2-MoE / Qwen3-MoE |
+| Architectures | popular open-weight families | Qwen2 / Qwen3 / Llama / Muse Glimmer dense, OLMoE / Qwen2-MoE / Qwen3-MoE |
 | API | OpenAI + Anthropic compatible | OpenAI-compatible (`/v1/chat/completions`, SSE) |
 | Desktop app | yes | no — CLI + server only |
 | Language | Rust | C++17, CMake, no dependencies beyond OpenMP |
@@ -306,10 +306,32 @@ local files; `run`/`serve`/`info` accept a registry name or a `.gguf` path.
 | `qwen2.5-0.5b` | Qwen2.5-0.5B-Instruct Q8_0 | 0.63 GiB | dense, quick start |
 | `llama3.2-1b` | Llama-3.2-1B-Instruct Q8_0 | 1.23 GiB | dense, Llama-3 chat template |
 | `olmoe-1b-7b` | OLMoE-1B-7B-Instruct Q4_K_M | 3.92 GiB | MoE 64 experts, top-8 |
+| `muse-glimmer-1.5-30b` | Muse Glimmer 1.5 30B INT4 Q4_K | ~14.6 GiB | dense, text only (see below) |
 | `qwen3-30b-a3b` | Qwen3-30B-A3B Q4_K_M | 17.3 GiB | MoE 128 experts, top-8; experts stream from disk, runs in a few GiB RAM |
 
 Any other GGUF with a supported architecture (`qwen2`, `qwen3`,
-`llama`, `olmoe`, `qwen2moe`, `qwen3moe`) can be run by path.
+`llama`, `muse-glimmer`, `olmoe`, `qwen2moe`, `qwen3moe`) can be run
+by path.
+
+**Muse Glimmer 1.5** (`muse-glimmer`, 52 layers, hidden 6656, GQA
+32Q/2KV x 128) runs text-only: gated attention output, 3:1
+sliding-window (2048, RoPE theta 500000) / global NoPE attention,
+sandwich post-norms, embedding norm, logit scale + tanh softcap 20.
+The vision projector (`mmproj-*.gguf`) and the DFlash-2 drafter are
+**not** supported. It is a 29.6B dense model: every decode token
+streams the full ~15.7 GB INT4 weights, so CPU decode is bounded by
+memory bandwidth. fluxcore compact-repacks the Q4_K weights resident
+at load when RAM allows (0.578 B/weight, 14.27 GiB resident,
+RAM-gated at 75% of total RAM) and runs the row-group VNNI kernels.
+Colab re-verification (2026-12-21, Xeon 12 vCPU, pure CPU) measured
+prefill 4.31 / 8.47 / 10.70 tok/s and decode 1.17 / 2.13 / 2.41
+tok/s at 2 / 4 / 8 threads -- at 8 threads 102.6% of llama.cpp
+prefill (10.43) and 106.1% of its decode (2.27) on the same machine.
+Chat output is coherent (reasoning in the self channel). Honest
+caveat: raw greedy output matches llama.cpp for the first sentence
+and then diverges (both continuations are reasonable; llama.cpp
+loops on France while fluxcore moves on to Italy/Spain), so outputs
+are not claimed token-identical.
 
 ## Quick start (from source)
 

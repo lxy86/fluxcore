@@ -149,3 +149,7 @@ add_test(NAME repack_store COMMAND test_repack_store)
 add_executable(test_speculative tests/test_speculative.cpp)
 target_link_libraries(test_speculative PRIVATE fluxcore)
 add_test(NAME speculative COMMAND test_speculative)
+
+add_executable(test_glimmer tests/test_glimmer.cpp)
+target_link_libraries(test_glimmer PRIVATE fluxcore)
+add_test(NAME glimmer_arch COMMAND test_glimmer)

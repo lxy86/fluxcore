@@ -1071,32 +1071,41 @@ bool gguf_gemm_fused(const std::vector<GemmJob>& jobs) {
       return false;
   }
   // Quantize each distinct activation row once (gate/up and q/k/v
-  // jobs share rows), keyed by row pointer + cols.
+  // jobs share rows), keyed by row pointer + cols. Collection is
+  // serial (pointer dedup), quantization parallel: for a 600-token
+  // Glimmer prefill this is ~18M elements per layer, which serially
+  // rivalled the GEMM itself.
   std::vector<ActQ> act_store;
   std::vector<std::vector<const ActQ*>> job_acts(jobs.size());
   {
-    std::vector<std::pair<const float*, int>> seen;  // row ptr -> store idx
-    size_t total_tok = 0;
-    for (const auto& jb : jobs) total_tok += jb.T > 0 ? jb.T : 0;
-    act_store.reserve(total_tok);
+    std::vector<std::pair<const float*, int>> seen;  // (row, cols)
+    std::vector<std::vector<int>> job_act_idx(jobs.size());
     for (size_t j = 0; j < jobs.size(); ++j) {
       const GemmJob& jb = jobs[j];
-      job_acts[j].reserve(jb.T > 0 ? jb.T : 0);
+      job_act_idx[j].reserve(jb.T > 0 ? jb.T : 0);
       for (int t = 0; t < jb.T; ++t) {
         const float* row =
             jb.X + (size_t)(jb.tok_idx ? jb.tok_idx[t] : t) * jb.x_stride;
-        const ActQ* found = nullptr;
-        // Linear scan is fine: distinct rows per call are bounded by
-        // assignments (top-k * T), and hits cluster (gate then up).
-        for (auto it = seen.rbegin(); it != seen.rend(); ++it)
-          if (it->first == row) { found = &act_store[it->second]; break; }
-        if (!found) {
-          act_store.push_back(quantize_act(row, jb.cols));
-          seen.push_back({row, (int)act_store.size() - 1});
-          found = &act_store.back();
+        int found = -1;
+        for (int i = (int)seen.size() - 1; i >= 0; --i)
+          if (seen[i].first == row && seen[i].second == jb.cols) {
+            found = i;
+            break;
+          }
+        if (found < 0) {
+          found = (int)seen.size();
+          seen.push_back({row, jb.cols});
         }
-        job_acts[j].push_back(found);
+        job_act_idx[j].push_back(found);
       }
+    }
+    act_store.resize(seen.size());
+#pragma omp parallel for schedule(static) if (seen.size() > 8)
+    for (size_t i = 0; i < seen.size(); ++i)
+      act_store[i] = quantize_act(seen[i].first, seen[i].second);
+    for (size_t j = 0; j < jobs.size(); ++j) {
+      job_acts[j].reserve(job_act_idx[j].size());
+      for (int idx : job_act_idx[j]) job_acts[j].push_back(&act_store[idx]);
     }
   }
   // Work units: (job, token tile, row-group|row). Tiles of <=8 tokens

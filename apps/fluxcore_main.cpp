@@ -134,7 +134,7 @@ static int cmd_pull(const std::string& name) {
   std::string mk = "mkdir -p " + shell_quote(dir);
   if (std::system(mk.c_str()) != 0) { std::cerr << "error: cannot create " << dir << "\n"; return 1; }
   std::string dest = dir + "/" + m->file;
-  if (file_size(dest) == m->size && sha256_of(dest) == m->sha256) {
+  if (m->size > 0 && file_size(dest) == m->size && sha256_of(dest) == m->sha256) {
     std::cout << name << " already downloaded and verified: " << dest << "\n";
     return 0;
   }
@@ -155,6 +155,10 @@ static int cmd_pull(const std::string& name) {
   std::string got = sha256_of(dest);
   if (got.empty()) {
     std::cerr << "warning: no sha256sum/shasum found, skipping verification\n";
+  } else if (m->sha256[0] == '\0') {
+    std::cout << "warning: registry has no sha256 for this model; "
+                 "download not verified (sha256 "
+              << got << ")\n";
   } else if (got != m->sha256) {
     std::cerr << "error: sha256 mismatch\n  expected " << m->sha256
               << "\n  got      " << got << "\n";
@@ -356,8 +360,8 @@ int main(int argc, char** argv) {
       for (int id : ids) std::cerr << " " << id;
       std::cerr << "\n";
     }
-    for (const char* stop : {"<|im_end|>", "<|eot_id|>"}) {
-      auto ids = model.tokenizer().encode(stop);
+    for (const char* stop : {"<|im_end|>", "<|eot_id|>", "<|eot|>", "<|end_of_text|>"}) {
+      auto ids = model.tokenizer().encode(stop, false);
       if (ids.size() == 1) p.stop_ids.push_back(ids[0]);
     }
     std::string pending;  // hold back incomplete UTF-8 tails (byte BPE)
@@ -392,6 +396,13 @@ int main(int argc, char** argv) {
     std::cerr << "[fluxcore] prompt " << r.prompt_ids.size() << " tok, prefill "
               << pre_tps << " tok/s; generated " << r.output_ids.size()
               << " tok, decode " << dec_tps << " tok/s\n";
+    if (!c.is_moe()) {
+      auto rp = model.repack_stats();
+      if (rp.resident_bytes)
+        std::cerr << "[fluxcore] compact repack resident "
+                  << rp.resident_bytes / 1048576.0 << " MiB in "
+                  << rp.resident_s << " s\n";
+    }
     if (c.is_moe()) {
       CacheStats st = model.expert_stats();
       std::cerr << "[fluxcore] experts: " << st.demand_accesses

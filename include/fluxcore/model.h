@@ -32,7 +32,21 @@ struct ModelConfig {
   int n_expert = 0, n_expert_used = 0, expert_ff = 0, shared_ff = 0;
   bool moe_renorm_topk = true;  // false for OLMoE (norm_topk_prob=false)
   bool rope_interleaved = false;  // llama GGUF: pairs (2i, 2i+1); Qwen: NeoX
+  // Muse Glimmer (muse-glimmer): hybrid sliding-window / global NoPE
+  // attention, gated attention output, sandwich post-norms, logit
+  // scale + tanh softcap. swa_pattern[li] true = sliding-window layer
+  // (RoPE on), false = global layer (NoPE). Empty = period-4 fallback.
+  int sliding_window = 0;
+  std::vector<char> swa_pattern;
+  float logit_scale = 1.f;
+  float logit_softcap = 0.f;
   bool is_moe() const { return n_expert > 0; }
+  bool is_glimmer() const { return arch == "muse-glimmer"; }
+  bool layer_is_swa(int li) const {
+    if (!is_glimmer() || sliding_window <= 0) return false;
+    if (li < (int)swa_pattern.size()) return swa_pattern[li] != 0;
+    return li % 4 != 3;  // [local, local, local, global] repeating
+  }
 };
 
 struct LoadOptions {
@@ -225,6 +239,9 @@ class Model {
  private:
   struct Layer {
     std::vector<float> attn_norm, ffn_norm;
+    std::vector<float> attn_post_norm, ffn_post_norm;  // Glimmer sandwich
+    const GgufTensor* t_attn_gate = nullptr;           // Glimmer gate_proj
+    RepackedMatrix r_attn_gate;
     std::vector<float> attn_q_norm, attn_k_norm;  // Qwen3 only
     QuantizedMatrix wq, wk, wv, wo, wgate, wup, wdown;
     std::vector<float> bq, bk, bv;  // Qwen2 only, may be empty
@@ -249,6 +266,13 @@ class Model {
     const GgufTensor *tgate = nullptr, *tup = nullptr, *tdown = nullptr;
     // R16-repacked resident projections (empty unless repack enabled).
     RepackedMatrix rq, rk, rv, ro, rsh_gate, rsh_up, rsh_down;
+    // Compact-repacked resident projections for native dense models
+    // (llama/Glimmer Q4_K/Q6_K): <1 B/weight, RAM-gated at load.
+    // Without these a 30B dense model runs the native-layout kernels
+    // (~14 Gw/s decode, per-row GEMM units in prefill) instead of the
+    // compact row-group kernels (~45-59 Gw/s).
+    CompactMatrix cq, ck, cv, co, c_attn_gate;
+    CompactMatrix cffn_gate, cffn_up, cffn_down;
   };
   ModelConfig cfg_;
   GgufFile gguf_;  // kept alive: expert slices are read from its mmap
@@ -258,6 +282,7 @@ class Model {
   const GgufTensor *t_embd_ = nullptr, *t_output_ = nullptr;  // MoE native
   QuantizedMatrix output_;       // empty if tied
   RepackedMatrix output_r_;      // MoE output projection, if repacked
+  CompactMatrix output_c_;       // native-dense output, if compact-repacked
   bool tied_ = true;
   bool native_dense_ = false;  // llama: native weights + fp32 activations
   std::vector<float> output_norm_;
@@ -297,12 +322,12 @@ class Model {
   // scratch + KV cache, sized on first generate
   int max_ctx_ = 0;
   std::vector<float> k_cache_, v_cache_;  // [layer][kv_head][ctx][head_dim]
-  std::vector<float> x_, xb_, q_, k_, v_, attn_out_, gate_, up_, logits_;
+  std::vector<float> x_, xb_, q_, k_, v_, attn_out_, attn_gate_, gate_, up_, logits_;
   QuantizedActivation qa_;
 
   // batched-prefill scratch, sized to the largest chunk seen
   int batch_cap_ = 0;
-  std::vector<float> bx_, bxb_, bq_, bk_, bv_, battn_, bgate_, bup_;
+  std::vector<float> bx_, bxb_, bq_, bk_, bv_, battn_, battn_gate_, bgate_, bup_;
   std::vector<float> rope_cos_, rope_sin_;  // [chunk][head_dim/2]
   QuantizedActivationBatch qbatch_;
 

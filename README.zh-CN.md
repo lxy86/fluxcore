@@ -53,7 +53,7 @@ fluxcore 针对的正是这一差距：在这里，CPU 不是 fallback 路径，
 | CPU int8 kernel | generic path | **AVX-512 VNNI `vpdpbusd`**（x86_64）/ **NEON `sdot`+`smmla`**（aarch64）GEMV + batched GEMM prefill、AVX2 sign-trick、scalar reference |
 | Expert streaming | SSD streaming | **zero-copy mmap 计算** + madvise LRU hot set + Markov prefetch；R16 repacked 常驻权重、fused multi-expert GEMV |
 | 模型格式 | GGUF（supported families） | GGUF v2/v3：F32/F16/BF16/Q8_0/Q4_K/Q6_K/Q4_0/Q5_0 |
-| 架构 | popular open-weight families | Qwen2 / Qwen3 / Llama dense、OLMoE / Qwen2-MoE / Qwen3-MoE |
+| 架构 | popular open-weight families | Qwen2 / Qwen3 / Llama / Muse Glimmer dense、OLMoE / Qwen2-MoE / Qwen3-MoE |
 | API | OpenAI + Anthropic compatible | OpenAI-compatible（`/v1/chat/completions`、SSE） |
 | Desktop app | 有 | 无——只有 CLI + server |
 | 语言 | Rust | C++17、CMake，除 OpenMP 外无依赖 |
@@ -304,10 +304,28 @@ local file；`run`/`serve`/`info` 接受 registry name 或 `.gguf` path。
 | `qwen2.5-0.5b` | Qwen2.5-0.5B-Instruct Q8_0 | 0.63 GiB | dense，quick start |
 | `llama3.2-1b` | Llama-3.2-1B-Instruct Q8_0 | 1.23 GiB | dense，Llama-3 chat template |
 | `olmoe-1b-7b` | OLMoE-1B-7B-Instruct Q4_K_M | 3.92 GiB | MoE 64 experts，top-8 |
+| `muse-glimmer-1.5-30b` | Muse Glimmer 1.5 30B INT4 Q4_K | ~14.6 GiB | dense，仅文本（见下） |
 | `qwen3-30b-a3b` | Qwen3-30B-A3B Q4_K_M | 17.3 GiB | MoE 128 experts，top-8；expert 从 disk streaming，可在几 GiB RAM 中运行 |
 
+**Muse Glimmer 1.5**（`muse-glimmer`，52 层、hidden 6656、GQA
+32Q/2KV x 128）仅支持纯文本：gated attention 输出、3:1
+滑动窗口（2048，RoPE theta 500000）/ 全局 NoPE 注意力、
+sandwich post-norm、embedding norm、logit scale + tanh softcap 20。
+视觉投影（`mmproj-*.gguf`）与 DFlash-2 drafter **不支持**。它是
+29.6B dense 模型，每个 decode token 都要流过全部约 15.7 GB INT4
+权重，CPU decode 受内存带宽上限约束。fluxcore 在 RAM 允许时于
+加载期把 Q4_K 权重紧凑 repack 常驻（0.578 B/weight，常驻
+14.27 GiB，门控为总 RAM 的 75%）并走 row-group VNNI 内核。
+2026-12-21 Colab 复验（Xeon 12 vCPU，纯 CPU）实测：2/4/8 线程
+prefill 4.31 / 8.47 / 10.70 tok/s，decode 1.17 / 2.13 / 2.41
+tok/s；8 线程为同机 llama.cpp prefill（10.43）的 102.6%、
+decode（2.27）的 106.1%。chat 输出连贯（self 通道推理）。
+如实说明：raw greedy 首句与 llama.cpp 一致后分叉（两者续写均
+合理，llama.cpp 循环 France，fluxcore 转 Italy/Spain 等），
+不宣称逐字一致。
+
 任何其他具有 supported architecture（`qwen2`、`qwen3`、
-`llama`、`olmoe`、`qwen2moe`、`qwen3moe`）的 GGUF 都可通过 path 运行。
+`llama`、`muse-glimmer`、`olmoe`、`qwen2moe`、`qwen3moe`）的 GGUF 都可通过 path 运行。
 
 ## 快速开始（从 source 构建）
 

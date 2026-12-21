@@ -33,6 +33,12 @@ inline const std::vector<RegistryModel>& model_registry() {
        "resolve/main/olmoe-1b-7b-0924-instruct-q4_k_m.gguf",
        "8c310f1435a1222338fd2d3d974975be9cd908180b644bab0c2a94da1ac32f3f",
        4213512672LL, "OLMoE-1B-7B-Instruct Q4_K_M (MoE 64x top-8, 3.92 GiB)"},
+      {"muse-glimmer-1.5-30b", "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+       "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/"
+       "resolve/main/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+       "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91",
+       15686273440LL,
+       "Muse Glimmer 1.5 30B INT4 Q4_K (dense, text only, 14.61 GiB)"},
       {"qwen3-30b-a3b", "qwen3-30b-a3b-q4_k_m.gguf",
        "https://huggingface.co/Qwen/Qwen3-30B-A3B-GGUF/resolve/main/"
        "Qwen3-30B-A3B-Q4_K_M.gguf",

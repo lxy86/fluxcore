@@ -88,7 +88,7 @@ void handle_chat(Model& model, int fd, const std::string& body,
   auto prompt_ids = model.tokenizer().encode(prompt);
   // <|im_end|> as stop in addition to eos
   for (const char* stop : {"<|im_end|>", "<|eot_id|>"}) {
-    auto ids = model.tokenizer().encode(stop);
+    auto ids = model.tokenizer().encode(stop, false);
     if (ids.size() == 1) p.stop_ids.push_back(ids[0]);
   }
 

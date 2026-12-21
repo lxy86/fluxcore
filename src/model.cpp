@@ -26,6 +26,24 @@ void rms_norm(const float* x, const float* w, float* y, int n, float eps) {
   for (int i = 0; i < n; ++i) y[i] = x[i] * inv * w[i];
 }
 
+void rms_norm_noweight(const float* x, float* y, int n, float eps) {
+  double ss = 0;
+  for (int i = 0; i < n; ++i) ss += (double)x[i] * x[i];
+  float inv = 1.f / std::sqrt((float)(ss / n) + eps);
+  for (int i = 0; i < n; ++i) y[i] = x[i] * inv;
+}
+
+// Glimmer head: logits *= logit_scale, then tanh softcap.
+void apply_logit_scale_softcap(float* logits, int n, float scale,
+                               float softcap) {
+  if (scale == 1.f && softcap <= 0.f) return;
+  for (int i = 0; i < n; ++i) {
+    float v = logits[i] * scale;
+    if (softcap > 0.f) v = softcap * std::tanh(v / softcap);
+    logits[i] = v;
+  }
+}
+
 void rope(float* vec, int n_head, int head_dim, int pos, float theta,
           const float* freq_factors = nullptr, bool interleaved = false) {
   // NeoX style: rotate pairs (i, i + head_dim/2).
@@ -89,28 +107,34 @@ float rng_float(uint64_t& s) { return (rng_next(s) >> 40) * (1.f / 16777216.f); 
 // Native-or-repacked projection job / direct call.
 GemvJob proj_job(const GgufFile& g, const GgufTensor* t,
                  const RepackedMatrix& r, int rows, int cols,
-                 const float* x, float* y) {
+                 const float* x, float* y,
+                 const CompactMatrix& cm = CompactMatrix{}) {
   GemvJob j;
   j.type = t->type;
   j.data = g.tensor_data(*t);
   j.repacked = r.empty() ? nullptr : &r;
+  if (!cm.empty() && cpu_has_fast_kernels()) j.compact_view = cm.view();
   j.rows = rows; j.cols = cols; j.x = x; j.y = y;
   return j;
 }
 void proj(const GgufFile& g, const GgufTensor* t, const RepackedMatrix& r,
-          int rows, int cols, const float* x, float* y) {
-  if (!r.empty() && cpu_has_fast_kernels()) gguf_gemv_repacked(r, x, y);
+          int rows, int cols, const float* x, float* y,
+          const CompactMatrix& cm = CompactMatrix{}) {
+  if (!cm.empty() && cpu_has_fast_kernels()) gguf_gemv_compact(cm, x, y);
+  else if (!r.empty() && cpu_has_fast_kernels()) gguf_gemv_repacked(r, x, y);
   else gguf_gemv(t->type, g.tensor_data(*t), rows, cols, x, y);
 }
 
 // Batched-projection job: T token rows (stride = cols in, rows out).
 GemmJob proj_gemm_job(const GgufFile& g, const GgufTensor* t,
                       const RepackedMatrix& r, int rows, int cols,
-                      const float* X, int T, float* Y) {
+                      const float* X, int T, float* Y,
+                      const CompactMatrix& cm = CompactMatrix{}) {
   GemmJob j;
   j.type = t->type;
   j.data = g.tensor_data(*t);
-  if (!r.empty() && cpu_has_fast_kernels()) j.repacked_view = r.view();
+  if (!cm.empty() && cpu_has_fast_kernels()) j.compact_view = cm.view();
+  else if (!r.empty() && cpu_has_fast_kernels()) j.repacked_view = r.view();
   j.rows = rows; j.cols = cols;
   j.X = X; j.T = T; j.x_stride = cols;
   j.Y = Y; j.y_stride = rows;
@@ -150,9 +174,11 @@ bool Model::load(const std::string& path, std::string& err,
   if (!g.open(path, err)) return false;
   cfg_.arch = g.meta_string("general.architecture");
   if (cfg_.arch != "qwen2" && cfg_.arch != "qwen3" && cfg_.arch != "olmoe" &&
-      cfg_.arch != "qwen2moe" && cfg_.arch != "qwen3moe" && cfg_.arch != "llama") {
+      cfg_.arch != "qwen2moe" && cfg_.arch != "qwen3moe" &&
+      cfg_.arch != "llama" && cfg_.arch != "muse-glimmer") {
     err = "unsupported architecture '" + cfg_.arch +
-          "' (qwen2/qwen3 dense, olmoe/qwen2moe/qwen3moe MoE)";
+          "' (qwen2/qwen3/llama/muse-glimmer dense, "
+          "olmoe/qwen2moe/qwen3moe MoE)";
     return false;
   }
   const std::string& a = cfg_.arch;
@@ -171,8 +197,37 @@ bool Model::load(const std::string& path, std::string& err,
   cfg_.n_expert = (int)g.meta_int(a + ".expert_count", 0);
   cfg_.n_expert_used = (int)g.meta_int(a + ".expert_used_count", 0);
   cfg_.moe_renorm_topk = cfg_.arch != "olmoe";  // OLMoE norm_topk_prob=false
-  cfg_.rope_interleaved = cfg_.arch == "llama";
+  // llama.cpp NORM (interleaved) RoPE layout: llama and muse-glimmer
+  // (the Glimmer converter un-permutes Q/K from HF rotate_half layout
+  // into interleaved pairs; NeoX pairing here degenerates output).
+  cfg_.rope_interleaved = cfg_.arch == "llama" || cfg_.is_glimmer();
   cfg_.expert_ff = (int)g.meta_int(a + ".expert_feed_forward_length", 0);
+  if (cfg_.is_glimmer()) {
+    cfg_.sliding_window =
+        (int)g.meta_int(a + ".attention.sliding_window", 2048);
+    // SWA layers use rope.freq_base_swa when present (official GGUF
+    // carries both keys, both 500000); global layers are NoPE.
+    cfg_.rope_theta =
+        (float)g.meta_float(a + ".rope.freq_base_swa", cfg_.rope_theta);
+    cfg_.logit_scale = (float)g.meta_float(a + ".logit_scale", 1.0);
+    cfg_.logit_softcap =
+        (float)g.meta_float(a + ".final_logit_softcapping", 0.0);
+    auto it = g.meta().find(a + ".attention.sliding_window_pattern");
+    if (it != g.meta().end() &&
+        it->second.kind == GgufValue::Array) {
+      for (auto& v : it->second.arr)
+        cfg_.swa_pattern.push_back(v.b || v.i ? 1 : 0);
+    }
+    // Scalar period form (older conversions): pattern length P means
+    // the last layer of each period is global.
+    if (cfg_.swa_pattern.empty()) {
+      int64_t period =
+          g.meta_int(a + ".attention.sliding_window_pattern", 4);
+      if (period > 1)
+        for (int i = 0; i < cfg_.n_layer; ++i)
+          cfg_.swa_pattern.push_back(i % period != period - 1 ? 1 : 0);
+    }
+  }
   // OLMoE norm_topk_prob=false
   name_ = g.meta_string("general.name", path);
   if (!cfg_.n_layer || !cfg_.n_embd || !cfg_.n_head || !cfg_.head_dim) {
@@ -199,7 +254,7 @@ bool Model::load(const std::string& path, std::string& err,
 
   // Llama runs native like MoE: int8 activation quantization measurably
   // degrades it (heavy-tailed norms, same failure as OLMoE).
-  native_dense_ = cfg_.arch == "llama";
+  native_dense_ = cfg_.arch == "llama" || cfg_.is_glimmer();
   const bool native = cfg_.is_moe() || native_dense_;
   if (native) {
     t_embd_ = g.find("token_embd.weight");
@@ -223,6 +278,20 @@ bool Model::load(const std::string& path, std::string& err,
     std::string p = "blk." + std::to_string(i) + ".";
     if (!load_vec(p + "attn_norm.weight", L.attn_norm, true)) return false;
     if (!load_vec(p + "ffn_norm.weight", L.ffn_norm, true)) return false;
+    if (cfg_.is_glimmer()) {
+      if (!load_vec(p + "post_attention_norm.weight", L.attn_post_norm,
+                    true))
+        return false;
+      if (!load_vec(p + "post_ffw_norm.weight", L.ffn_post_norm, true))
+        return false;
+      L.t_attn_gate = g.find(p + "attn_gate.weight");
+      if (!L.t_attn_gate)
+        L.t_attn_gate = g.find(p + "attn_output_gate.weight");
+      if (!L.t_attn_gate) {
+        err = p + "missing attn_gate.weight";
+        return false;
+      }
+    }
     load_vec(p + "attn_q_norm.weight", L.attn_q_norm, false);
     load_vec(p + "attn_k_norm.weight", L.attn_k_norm, false);
     if (native) {
@@ -286,6 +355,72 @@ bool Model::load(const std::string& path, std::string& err,
     load_vec(p + "attn_v.bias", L.bv, false);
   }
 
+  if (native_dense_ && opts.repack && cpu_has_fast_kernels()) {
+    // Compact-repack every Q4_K/Q6_K projection resident (Glimmer is
+    // all Q4_K: ~0.578 B/weight, ~16 GiB for 30B). RAM-gated like the
+    // MoE sidecar: above 75% of total RAM the copy would thrash the
+    // page cache against the GGUF mmap, so stay on native kernels.
+    struct Item { const GgufTensor* t; CompactMatrix* cm; int rows, cols; };
+    std::vector<Item> items;
+    const int E = cfg_.n_embd, QD = cfg_.n_head * cfg_.head_dim,
+              KVD = cfg_.n_head_kv * cfg_.head_dim;
+    for (auto& L : layers_) {
+      items.push_back({L.tq, &L.cq, QD, E});
+      items.push_back({L.tk, &L.ck, KVD, E});
+      items.push_back({L.tv, &L.cv, KVD, E});
+      items.push_back({L.to, &L.co, E, QD});
+      if (L.t_attn_gate)
+        items.push_back({L.t_attn_gate, &L.c_attn_gate, QD, E});
+      if (L.tgate) {
+        items.push_back({L.tgate, &L.cffn_gate, cfg_.n_ff, E});
+        items.push_back({L.tup, &L.cffn_up, cfg_.n_ff, E});
+        items.push_back({L.tdown, &L.cffn_down, E, cfg_.n_ff});
+      }
+    }
+    items.push_back({t_output_, &output_c_, cfg_.n_vocab, E});
+    uint64_t est = 0;
+    for (auto& it : items)
+      if (it.t && (it.t->type == GgufType::Q4_K ||
+                   it.t->type == GgufType::Q6_K) && it.cols % 256 == 0)
+        est += CompactView::bytes_for(it.t->type, it.rows, it.cols);
+    uint64_t mem_total = 0;
+#if defined(__APPLE__)
+    {
+      size_t len = sizeof(mem_total);
+      if (sysctlbyname("hw.memsize", &mem_total, &len, nullptr, 0) != 0)
+        mem_total = 0;
+    }
+#endif
+    if (mem_total == 0) {
+      if (FILE* f = std::fopen("/proc/meminfo", "r")) {
+        char line[128];
+        while (std::fgets(line, sizeof(line), f))
+          if (std::sscanf(line, "MemTotal: %lu kB", &mem_total) == 1) break;
+        std::fclose(f);
+        mem_total *= 1024;
+      }
+    }
+    if (est > 0 && (mem_total == 0 || est <= mem_total * 3 / 4)) {
+      auto t0 = std::chrono::steady_clock::now();
+      for (auto& it : items)
+        if (it.t && gguf_repack_compact(it.t->type, g.tensor_data(*it.t),
+                                        it.rows, it.cols, *it.cm))
+          repack_stats_.resident_bytes += it.cm->bytes();
+      repack_stats_.resident_s =
+          std::chrono::duration<double>(std::chrono::steady_clock::now() - t0)
+              .count();
+      std::fprintf(stderr,
+                   "[fluxcore] compact-repacked dense weights: %.2f GiB "
+                   "in %.2f s\n",
+                   repack_stats_.resident_bytes / 1073741824.0,
+                   repack_stats_.resident_s);
+    } else if (est > 0) {
+      std::fprintf(stderr,
+                   "[fluxcore] compact repack skipped: %.2f GiB > 75%% "
+                   "of RAM %.2f GiB (native kernels)\n",
+                   est / 1073741824.0, mem_total / 1073741824.0);
+    }
+  }
   if (cfg_.is_moe()) {
     if (cfg_.n_expert_used <= 0) cfg_.n_expert_used = 1;
     const int EFF = cfg_.expert_ff;
@@ -686,6 +821,8 @@ void Model::forward(int token, int pos, float* logits) {
       for (int i = 0; i < kBlock; ++i) x_[b * kBlock + i] = s * w[b * kBlock + i];
     }
   }
+  if (c.is_glimmer())  // weightless embedding RMSNorm
+    rms_norm_noweight(x_.data(), x_.data(), E, c.rms_eps);
   int group = H / KV;
   for (int li = 0; li < c.n_layer; ++li) {
     Layer& L = layers_[li];
@@ -693,14 +830,21 @@ void Model::forward(int token, int pos, float* logits) {
     if (L.tq) {
       if (cpu_has_fast_kernels() && fused_) {
         std::vector<GemvJob> jobs = {
-            proj_job(gguf_, L.tq, L.rq, H * D, E, xb_.data(), q_.data()),
-            proj_job(gguf_, L.tk, L.rk, KV * D, E, xb_.data(), k_.data()),
-            proj_job(gguf_, L.tv, L.rv, KV * D, E, xb_.data(), v_.data())};
+            proj_job(gguf_, L.tq, L.rq, H * D, E, xb_.data(), q_.data(), L.cq),
+            proj_job(gguf_, L.tk, L.rk, KV * D, E, xb_.data(), k_.data(), L.ck),
+            proj_job(gguf_, L.tv, L.rv, KV * D, E, xb_.data(), v_.data(), L.cv)};
+        if (L.t_attn_gate)
+          jobs.push_back(proj_job(gguf_, L.t_attn_gate, L.r_attn_gate,
+                                  H * D, E, xb_.data(), attn_gate_.data(),
+                                  L.c_attn_gate));
         gguf_gemv_fused(jobs);
       } else {
-        proj(gguf_, L.tq, L.rq, H * D, E, xb_.data(), q_.data());
-        proj(gguf_, L.tk, L.rk, KV * D, E, xb_.data(), k_.data());
-        proj(gguf_, L.tv, L.rv, KV * D, E, xb_.data(), v_.data());
+        proj(gguf_, L.tq, L.rq, H * D, E, xb_.data(), q_.data(), L.cq);
+        proj(gguf_, L.tk, L.rk, KV * D, E, xb_.data(), k_.data(), L.ck);
+        proj(gguf_, L.tv, L.rv, KV * D, E, xb_.data(), v_.data(), L.cv);
+        if (L.t_attn_gate)
+          proj(gguf_, L.t_attn_gate, L.r_attn_gate, H * D, E, xb_.data(),
+               attn_gate_.data(), L.c_attn_gate);
       }
     } else {
       quantize_activation(xb_.data(), E, qa_);
@@ -723,12 +867,14 @@ void Model::forward(int token, int pos, float* logits) {
     else if (!L.attn_k_norm.empty())
       for (int h = 0; h < KV; ++h)
         rms_norm(k_.data() + h * D, L.attn_k_norm.data(), k_.data() + h * D, D, c.rms_eps);
-    rope(q_.data(), H, D, pos, c.rope_theta,
-         rope_freqs_.empty() ? nullptr : rope_freqs_.data(),
-         c.rope_interleaved);
-    rope(k_.data(), KV, D, pos, c.rope_theta,
-         rope_freqs_.empty() ? nullptr : rope_freqs_.data(),
-         c.rope_interleaved);
+    if (!c.is_glimmer() || c.layer_is_swa(li)) {  // global layers: NoPE
+      rope(q_.data(), H, D, pos, c.rope_theta,
+           rope_freqs_.empty() ? nullptr : rope_freqs_.data(),
+           c.rope_interleaved);
+      rope(k_.data(), KV, D, pos, c.rope_theta,
+           rope_freqs_.empty() ? nullptr : rope_freqs_.data(),
+           c.rope_interleaved);
+    }
 
     size_t layer_off = (size_t)li * KV * max_ctx_ * D;
     for (int h = 0; h < KV; ++h) {
@@ -745,9 +891,12 @@ void Model::forward(int token, int pos, float* logits) {
       const float* qh = q_.data() + h * D;
       const float* kc = &k_cache_[layer_off + (size_t)kvh * max_ctx_ * D];
       const float* vc = &v_cache_[layer_off + (size_t)kvh * max_ctx_ * D];
+      const int t0 = c.layer_is_swa(li)
+                         ? std::max(0, pos - c.sliding_window + 1)
+                         : 0;
       std::vector<float> sc(pos + 1);
       float mx = -1e30f;
-      for (int t = 0; t <= pos; ++t) {
+      for (int t = t0; t <= pos; ++t) {
         double dot = 0;
         const float* kt = kc + (size_t)t * D;
         for (int i = 0; i < D; ++i) dot += (double)qh[i] * kt[i];
@@ -755,22 +904,27 @@ void Model::forward(int token, int pos, float* logits) {
         mx = std::max(mx, sc[t]);
       }
       double sum = 0;
-      for (int t = 0; t <= pos; ++t) { sc[t] = std::exp(sc[t] - mx); sum += sc[t]; }
+      for (int t = t0; t <= pos; ++t) { sc[t] = std::exp(sc[t] - mx); sum += sc[t]; }
       float* out = attn_out_.data() + h * D;
       std::memset(out, 0, D * 4);
-      for (int t = 0; t <= pos; ++t) {
+      for (int t = t0; t <= pos; ++t) {
         float w = (float)(sc[t] / sum);
         const float* vt = vc + (size_t)t * D;
         for (int i = 0; i < D; ++i) out[i] += w * vt[i];
       }
     }
     (void)scores;
+    if (L.t_attn_gate)
+      for (int i = 0; i < H * D; ++i)
+        attn_out_[i] *= 1.f / (1.f + std::exp(-attn_gate_[i]));
     if (L.to) {
-      proj(gguf_, L.to, L.ro, E, H * D, attn_out_.data(), xb_.data());
+      proj(gguf_, L.to, L.ro, E, H * D, attn_out_.data(), xb_.data(), L.co);
     } else {
       quantize_activation(attn_out_.data(), H * D, qa_);
       gemv(L.wo.view(), qa_, xb_.data());
     }
+    if (!L.attn_post_norm.empty())
+      rms_norm(xb_.data(), L.attn_post_norm.data(), xb_.data(), E, 1e-8f);
     for (int i = 0; i < E; ++i) x_[i] += xb_[i];
 
     rms_norm(x_.data(), L.ffn_norm.data(), xb_.data(), E, c.rms_eps);
@@ -778,13 +932,15 @@ void Model::forward(int token, int pos, float* logits) {
       ffn_moe(li, L);
       for (int i = 0; i < E; ++i) x_[i] += moe_acc_[i];
     } else if (L.tgate) {
-      proj(gguf_, L.tgate, L.rsh_gate, c.n_ff, E, xb_.data(), gate_.data());
-      proj(gguf_, L.tup, L.rsh_up, c.n_ff, E, xb_.data(), up_.data());
+      proj(gguf_, L.tgate, L.rsh_gate, c.n_ff, E, xb_.data(), gate_.data(), L.cffn_gate);
+      proj(gguf_, L.tup, L.rsh_up, c.n_ff, E, xb_.data(), up_.data(), L.cffn_up);
       for (int i = 0; i < c.n_ff; ++i) {
         float gv = gate_[i];
         gate_[i] = gv / (1.f + std::exp(-gv)) * up_[i];
       }
-      proj(gguf_, L.tdown, L.rsh_down, E, c.n_ff, gate_.data(), xb_.data());
+      proj(gguf_, L.tdown, L.rsh_down, E, c.n_ff, gate_.data(), xb_.data(), L.cffn_down);
+      if (!L.ffn_post_norm.empty())
+        rms_norm(xb_.data(), L.ffn_post_norm.data(), xb_.data(), E, 1e-8f);
       for (int i = 0; i < E; ++i) x_[i] += xb_[i];
     } else {
       quantize_activation(xb_.data(), E, qa_);
@@ -801,11 +957,14 @@ void Model::forward(int token, int pos, float* logits) {
   }
   rms_norm(x_.data(), output_norm_.data(), xb_.data(), E, c.rms_eps);
   if (t_output_) {
-    proj(gguf_, t_output_, output_r_, c.n_vocab, E, xb_.data(), logits);
+    proj(gguf_, t_output_, output_r_, c.n_vocab, E, xb_.data(), logits, output_c_);
   } else {
     quantize_activation(xb_.data(), E, qa_);
     gemv(tied_ ? tok_embd_.view() : output_.view(), qa_, logits);
   }
+  if (c.is_glimmer())
+    apply_logit_scale_softcap(logits, c.n_vocab, c.logit_scale,
+                              c.logit_softcap);
 }
 
 void Model::forward_batch_moe(const int* ids, int T, int pos0, float* logits,
@@ -826,6 +985,12 @@ void Model::forward_batch_moe(const int* ids, int T, int pos0, float* logits,
     rope_cos_.assign((size_t)T * (D / 2), 0);
     rope_sin_.assign((size_t)T * (D / 2), 0);
   }
+  if ((int)bgate_.size() < T * c.n_ff) {
+    bgate_.assign((size_t)T * c.n_ff, 0);
+    bup_.assign((size_t)T * c.n_ff, 0);
+  }
+  if ((int)battn_gate_.size() < T * QD)
+    battn_gate_.assign((size_t)T * QD, 0);
   for (int t = 0; t < T; ++t) {
     int pos = pos0 + t;
     for (int i = 0; i < D / 2; ++i) {
@@ -837,6 +1002,9 @@ void Model::forward_batch_moe(const int* ids, int T, int pos0, float* logits,
     }
     gguf_dequant_row(t_embd_->type, gguf_.tensor_data(*t_embd_), ids[t], E,
                      bx_.data() + (size_t)t * E);
+    if (c.is_glimmer())
+      rms_norm_noweight(bx_.data() + (size_t)t * E,
+                        bx_.data() + (size_t)t * E, E, c.rms_eps);
   }
   const float attn_scale = 1.f / std::sqrt((float)D);
   std::vector<float> moe_out((size_t)T * E);
@@ -850,11 +1018,15 @@ void Model::forward_batch_moe(const int* ids, int T, int pos0, float* logits,
     if (grouped && T > 1) {
       std::vector<GemmJob> jobs = {
           proj_gemm_job(gguf_, L.tq, L.rq, QD, E, bxb_.data(), T,
-                        bq_.data()),
+                        bq_.data(), L.cq),
           proj_gemm_job(gguf_, L.tk, L.rk, KVD, E, bxb_.data(), T,
-                        bk_.data()),
+                        bk_.data(), L.ck),
           proj_gemm_job(gguf_, L.tv, L.rv, KVD, E, bxb_.data(), T,
-                        bv_.data())};
+                        bv_.data(), L.cv)};
+      if (L.t_attn_gate)
+        jobs.push_back(proj_gemm_job(gguf_, L.t_attn_gate, L.r_attn_gate,
+                                     QD, E, bxb_.data(), T,
+                                     battn_gate_.data(), L.c_attn_gate));
       qkv_done = gguf_gemm_fused(jobs);
     }
     for (int t = 0; t < T; ++t) {
@@ -865,14 +1037,22 @@ void Model::forward_batch_moe(const int* ids, int T, int pos0, float* logits,
       if (qkv_done) {
       } else if (cpu_has_fast_kernels() && fused_) {
         std::vector<GemvJob> jobs = {
-            proj_job(gguf_, L.tq, L.rq, QD, E, xb, q),
-            proj_job(gguf_, L.tk, L.rk, KVD, E, xb, k),
-            proj_job(gguf_, L.tv, L.rv, KVD, E, xb, v)};
+            proj_job(gguf_, L.tq, L.rq, QD, E, xb, q, L.cq),
+            proj_job(gguf_, L.tk, L.rk, KVD, E, xb, k, L.ck),
+            proj_job(gguf_, L.tv, L.rv, KVD, E, xb, v, L.cv)};
+        if (L.t_attn_gate)
+          jobs.push_back(proj_job(gguf_, L.t_attn_gate, L.r_attn_gate, QD,
+                                  E, xb,
+                                  battn_gate_.data() + (size_t)t * QD,
+                                  L.c_attn_gate));
         gguf_gemv_fused(jobs);
       } else {
-        proj(gguf_, L.tq, L.rq, QD, E, xb, q);
-        proj(gguf_, L.tk, L.rk, KVD, E, xb, k);
-        proj(gguf_, L.tv, L.rv, KVD, E, xb, v);
+        proj(gguf_, L.tq, L.rq, QD, E, xb, q, L.cq);
+        proj(gguf_, L.tk, L.rk, KVD, E, xb, k, L.ck);
+        proj(gguf_, L.tv, L.rv, KVD, E, xb, v, L.cv);
+        if (L.t_attn_gate)
+          proj(gguf_, L.t_attn_gate, L.r_attn_gate, QD, E, xb,
+               battn_gate_.data() + (size_t)t * QD, L.c_attn_gate);
       }
       if (!L.bq.empty()) for (int i = 0; i < QD; ++i) q[i] += L.bq[i];
       if (!L.bk.empty()) for (int i = 0; i < KVD; ++i) k[i] += L.bk[i];
@@ -887,10 +1067,12 @@ void Model::forward_batch_moe(const int* ids, int T, int pos0, float* logits,
       else if (!L.attn_k_norm.empty())
         for (int h = 0; h < KV; ++h)
           rms_norm(k + h * D, L.attn_k_norm.data(), k + h * D, D, c.rms_eps);
-      const float* cr = rope_cos_.data() + (size_t)t * (D / 2);
-      const float* sr = rope_sin_.data() + (size_t)t * (D / 2);
-      rope_apply(q, H, D, cr, sr, c.rope_interleaved);
-      rope_apply(k, KV, D, cr, sr, c.rope_interleaved);
+      if (!c.is_glimmer() || c.layer_is_swa(li)) {
+        const float* cr = rope_cos_.data() + (size_t)t * (D / 2);
+        const float* sr = rope_sin_.data() + (size_t)t * (D / 2);
+        rope_apply(q, H, D, cr, sr, c.rope_interleaved);
+        rope_apply(k, KV, D, cr, sr, c.rope_interleaved);
+      }
       const int pos = pos0 + t;
       for (int h = 0; h < KV; ++h) {
         std::memcpy(&k_cache_[layer_off + ((size_t)h * max_ctx_ + pos) * D],
@@ -908,9 +1090,12 @@ void Model::forward_batch_moe(const int* ids, int T, int pos0, float* logits,
       const float* kc = &k_cache_[layer_off + (size_t)kvh * max_ctx_ * D];
       const float* vc = &v_cache_[layer_off + (size_t)kvh * max_ctx_ * D];
       float* out = battn_.data() + (size_t)t * QD + h * D;
+      const int s0 = c.layer_is_swa(li)
+                         ? std::max(0, pos - c.sliding_window + 1)
+                         : 0;
       std::vector<float> sc(pos + 1);
       float mx = -1e30f;
-      for (int s = 0; s <= pos; ++s) {
+      for (int s = s0; s <= pos; ++s) {
         const float* kt = kc + (size_t)s * D;
         double dot = 0;
         for (int i = 0; i < D; ++i) dot += (double)qh[i] * kt[i];
@@ -918,24 +1103,35 @@ void Model::forward_batch_moe(const int* ids, int T, int pos0, float* logits,
         mx = std::max(mx, sc[s]);
       }
       double sum = 0;
-      for (int s = 0; s <= pos; ++s) { sc[s] = std::exp(sc[s] - mx); sum += sc[s]; }
+      for (int s = s0; s <= pos; ++s) { sc[s] = std::exp(sc[s] - mx); sum += sc[s]; }
       std::memset(out, 0, D * 4);
-      for (int s = 0; s <= pos; ++s) {
+      for (int s = s0; s <= pos; ++s) {
         float w = (float)(sc[s] / sum);
         const float* vt = vc + (size_t)s * D;
         for (int i = 0; i < D; ++i) out[i] += w * vt[i];
       }
     }
+    if (L.t_attn_gate)
+#pragma omp parallel for schedule(static) if ((size_t)T * QD >= 16384)
+      for (size_t i = 0; i < (size_t)T * QD; ++i)
+        battn_[i] *= 1.f / (1.f + std::exp(-battn_gate_[i]));
     bool o_done = false;
     if (grouped && T > 1) {
       std::vector<GemmJob> jobs = {proj_gemm_job(
-          gguf_, L.to, L.ro, E, QD, battn_.data(), T, bxb_.data())};
+          gguf_, L.to, L.ro, E, QD, battn_.data(), T, bxb_.data(), L.co)};
       o_done = gguf_gemm_fused(jobs);
     }
+    if (o_done && !L.attn_post_norm.empty())
+      rms_norm_batch(bxb_.data(), L.attn_post_norm.data(), bxb_.data(), T,
+                     E, 1e-8f);
     for (int t = 0; t < T; ++t) {
-      if (!o_done)
+      if (!o_done) {
         proj(gguf_, L.to, L.ro, E, QD, battn_.data() + (size_t)t * QD,
-             bxb_.data() + (size_t)t * E);
+             bxb_.data() + (size_t)t * E, L.co);
+        if (!L.attn_post_norm.empty())
+          rms_norm(bxb_.data() + (size_t)t * E, L.attn_post_norm.data(),
+                   bxb_.data() + (size_t)t * E, E, 1e-8f);
+      }
       float* x = bx_.data() + (size_t)t * E;
       const float* xb = bxb_.data() + (size_t)t * E;
       for (int i = 0; i < E; ++i) x[i] += xb[i];
@@ -1146,6 +1342,39 @@ void Model::forward_batch_moe(const int* ids, int T, int pos0, float* logits,
           for (int i = 0; i < E; ++i) out[i] += scales[t] * tmp[i];
         }
       }
+    } else if (L.tgate) {
+      // Native dense FFN (Glimmer): batched GEMM gate/up/down.
+      bool ff_done = false;
+      if (grouped && T > 1) {
+        std::vector<GemmJob> jobs = {
+            proj_gemm_job(gguf_, L.tgate, L.rsh_gate, c.n_ff, E,
+                          bxb_.data(), T, bgate_.data(), L.cffn_gate),
+            proj_gemm_job(gguf_, L.tup, L.rsh_up, c.n_ff, E, bxb_.data(),
+                          T, bup_.data(), L.cffn_up)};
+        if (gguf_gemm_fused(jobs)) {
+#pragma omp parallel for schedule(static) if ((size_t)T * c.n_ff >= 16384)
+          for (size_t i = 0; i < (size_t)T * c.n_ff; ++i) {
+            float gv = bgate_[i];
+            bgate_[i] = gv / (1.f + std::exp(-gv)) * bup_[i];
+          }
+          std::vector<GemmJob> djobs = {proj_gemm_job(
+              gguf_, L.tdown, L.rsh_down, E, c.n_ff, bgate_.data(), T,
+              moe_out.data(), L.cffn_down)};
+          ff_done = gguf_gemm_fused(djobs);
+        }
+      }
+      if (!ff_done)
+        for (int t = 0; t < T; ++t) {
+          const float* xb = bxb_.data() + (size_t)t * E;
+          proj(gguf_, L.tgate, L.rsh_gate, c.n_ff, E, xb, gate_.data(), L.cffn_gate);
+          proj(gguf_, L.tup, L.rsh_up, c.n_ff, E, xb, up_.data(), L.cffn_up);
+          for (int i = 0; i < c.n_ff; ++i) {
+            float gv = gate_[i];
+            gate_[i] = gv / (1.f + std::exp(-gv)) * up_[i];
+          }
+          proj(gguf_, L.tdown, L.rsh_down, E, c.n_ff, gate_.data(),
+               moe_out.data() + (size_t)t * E, L.cffn_down);
+        }
     } else {
       // Dense FFN inside an MoE model (hybrid layers): per token.
       for (int t = 0; t < T; ++t) {
@@ -1161,6 +1390,9 @@ void Model::forward_batch_moe(const int* ids, int T, int pos0, float* logits,
         gemv(L.wdown.view(), qa_, moe_out.data() + (size_t)t * E);
       }
     }
+    if (!L.ffn_post_norm.empty())
+      rms_norm_batch(moe_out.data(), L.ffn_post_norm.data(), moe_out.data(),
+                     T, E, 1e-8f);
     for (size_t i = 0; i < (size_t)T * E; ++i) bx_[i] += moe_out[i];
   }
   if (logits_all) {
@@ -1171,19 +1403,27 @@ void Model::forward_batch_moe(const int* ids, int T, int pos0, float* logits,
     if (grouped_gemm_ && cpu_has_fast_kernels() && T > 1) {
       std::vector<GemmJob> jobs = {proj_gemm_job(
           gguf_, t_output_, output_r_, c.n_vocab, E, bxb_.data(), T,
-          logits_all)};
+          logits_all, output_c_)};
       done = gguf_gemm_fused(jobs);
     }
     if (!done)
       for (int t = 0; t < T; ++t)
         proj(gguf_, t_output_, output_r_, c.n_vocab, E,
              bxb_.data() + (size_t)t * E,
-             logits_all + (size_t)t * c.n_vocab);
+             logits_all + (size_t)t * c.n_vocab, output_c_);
+    if (c.is_glimmer())
+      for (int t = 0; t < T; ++t)
+        apply_logit_scale_softcap(logits_all + (size_t)t * c.n_vocab,
+                                  c.n_vocab, c.logit_scale,
+                                  c.logit_softcap);
   }
   if (logits) {
     rms_norm(bx_.data() + (size_t)(T - 1) * E, output_norm_.data(),
              xb_.data(), E, c.rms_eps);
-    proj(gguf_, t_output_, output_r_, c.n_vocab, E, xb_.data(), logits);
+    proj(gguf_, t_output_, output_r_, c.n_vocab, E, xb_.data(), logits, output_c_);
+    if (c.is_glimmer())
+      apply_logit_scale_softcap(logits, c.n_vocab, c.logit_scale,
+                                c.logit_softcap);
   }
 }
 
@@ -1483,6 +1723,7 @@ void Model::alloc_scratch(int max_ctx) {
   k_.assign(c.n_head_kv * c.head_dim, 0);
   v_.assign(c.n_head_kv * c.head_dim, 0);
   attn_out_.assign(c.n_head * c.head_dim, 0);
+  attn_gate_.assign(c.n_head * c.head_dim, 0);
   int ff = std::max({c.n_ff, c.expert_ff, c.shared_ff});
   gate_.assign(ff, 0); up_.assign(ff, 0);
   logits_.assign(c.n_vocab, 0);
@@ -1497,13 +1738,13 @@ std::vector<float> Model::prompt_logits(const std::vector<int>& prompt_ids,
   max_ctx_ = std::min(c.n_ctx_train, (int)prompt_ids.size() + 8);
   max_ctx_ = std::max(max_ctx_, 64);
   alloc_scratch(max_ctx_);
-  if (batched && !native_dense_ && prompt_ids.size() > 1) {
+  if (batched && (!native_dense_ || c.is_glimmer()) && prompt_ids.size() > 1) {
     constexpr int kChunk = 64;
     int pos = 0;
     const int n_prompt = std::min((int)prompt_ids.size(), max_ctx_);
     while (pos < n_prompt) {
       int T = std::min(kChunk, n_prompt - pos);
-      if (c.is_moe())
+      if (c.is_moe() || c.is_glimmer())
         forward_batch_moe(prompt_ids.data() + pos, T, pos,
                           pos + T >= n_prompt ? logits_.data() : nullptr);
       else
@@ -1568,13 +1809,13 @@ std::vector<float> Model::session_prefill(
   max_ctx_ = std::max(64, std::min(cfg_.n_ctx_train, max_ctx));
   alloc_scratch(max_ctx_);
   int pos = 0;
-  if (!native_dense_ && prompt_ids.size() > 1) {
+  if ((!native_dense_ || cfg_.is_glimmer()) && prompt_ids.size() > 1) {
     constexpr int kChunk = 64;
     const int n_prompt = std::min((int)prompt_ids.size(), max_ctx_);
     while (pos < n_prompt) {
       int T = std::min(kChunk, n_prompt - pos);
       bool last = pos + T >= n_prompt;
-      if (cfg_.is_moe())
+      if (cfg_.is_moe() || cfg_.is_glimmer())
         forward_batch_moe(prompt_ids.data() + pos, T, pos,
                           last ? logits_.data() : nullptr);
       else
@@ -1696,7 +1937,7 @@ void Model::generate_speculative(const std::vector<int>& prompt_ids,
     batch.push_back(pending);
     batch.insert(batch.end(), drafts.begin(), drafts.end());
     const int T = K + 1;
-    if (c.is_moe()) {
+    if (c.is_moe() || c.is_glimmer()) {
       forward_batch_moe(batch.data(), T, pos, nullptr, logits_all.data());
     } else if (native_dense_) {
       // No batched GEMM path for native dense weights yet: verify
@@ -1759,7 +2000,7 @@ GenResult Model::generate(const std::vector<int>& prompt_ids,
 
   auto t0 = std::chrono::steady_clock::now();
   int pos = 0;
-  if (params.batched_prefill && !native_dense_ && prompt_ids.size() > 1) {
+  if (params.batched_prefill && (!native_dense_ || c.is_glimmer()) && prompt_ids.size() > 1) {
     // Chunked batched prefill: 64 tokens keeps the packed activation
     // block for the widest projection (64 x n_ff bytes) L2-resident
     // while still amortizing each weight stream over 64 tokens.
@@ -1768,7 +2009,7 @@ GenResult Model::generate(const std::vector<int>& prompt_ids,
     while (pos < n_prompt) {
       int T = std::min(kChunk, n_prompt - pos);
       bool last = pos + T >= n_prompt;
-      if (c.is_moe())
+      if (c.is_moe() || c.is_glimmer())
         forward_batch_moe(prompt_ids.data() + pos, T, pos,
                           last ? logits_.data() : nullptr);
       else

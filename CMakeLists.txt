@@ -1,5 +1,8 @@
 cmake_minimum_required(VERSION 3.16)
-project(fluxcore CXX)
+# Version single source of truth: bump here, `fluxcore --version`,
+# bench/doctor output and the CLI smoke test all follow. Release tags
+# are v${PROJECT_VERSION}.
+project(fluxcore VERSION 0.3.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -102,6 +105,8 @@ endif()
 
 add_executable(fluxcore-cli apps/fluxcore_main.cpp)
 set_target_properties(fluxcore-cli PROPERTIES OUTPUT_NAME fluxcore)
+target_compile_definitions(fluxcore-cli PRIVATE
+  FLUXCORE_VERSION="${PROJECT_VERSION}")
 target_link_libraries(fluxcore-cli PRIVATE fluxcore)
 target_compile_options(fluxcore-cli PRIVATE -O3)
 if(FLUXCORE_NATIVE)
@@ -153,3 +158,10 @@ add_test(NAME speculative COMMAND test_speculative)
 add_executable(test_glimmer tests/test_glimmer.cpp)
 target_link_libraries(test_glimmer PRIVATE fluxcore)
 add_test(NAME glimmer_arch COMMAND test_glimmer)
+
+# CLI smoke: --version must equal the CMake project version (guards
+# against the stale hard-coded version string shipped in v0.2.0),
+# doctor/help output, bench argument errors. No model file needed.
+add_test(NAME cli_smoke
+  COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cli.sh
+          $<TARGET_FILE:fluxcore-cli> ${PROJECT_VERSION})

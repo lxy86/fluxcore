@@ -364,6 +364,31 @@ Default thread count is 2 (measured best on the benchmark VM; small GEMVs
 plus shared vCPUs punish more threads) — override with `--threads N` or
 `OMP_NUM_THREADS`.
 
+## Benchmark your machine / check your install (v0.3.0)
+
+`fluxcore bench` is built into the shipped binary (the prebuilt tarballs
+never contained the source-only `fluxcore-bench` microbench), so any
+install can reproduce a prefill/decode number in one command:
+
+```sh
+fluxcore doctor                 # version, kernel dispatch, cores/RAM, model dir
+fluxcore bench qwen2.5-0.5b     # 1 warmup + 3 greedy repeats, median reported
+fluxcore bench qwen2.5-0.5b --repeats 5 --max-tokens 128 --threads 4 --json
+bench/compare.sh models/qwen2.5-0.5b-instruct-q8_0.gguf 64 3   # + llama.cpp side
+```
+
+Methodology, stated plainly: fixed default prompt (chat template unless
+`--raw`), greedy decoding so every repeat does identical work, one warmup
+run excluded (page-in/repack), load time reported separately and excluded,
+median with min–max spread. It is a warm-page-cache number; the first run
+after `pull` can be disk-bound. `bench/compare.sh` additionally runs
+`llama-bench` on the same GGUF/threads/decode length when it finds one
+(`$LLAMA_BENCH`, PATH, or `/tmp/llama.cpp/build/bin`); llama-bench prefill
+uses synthetic tokens of the same count, not the same prompt text, so
+decode is the strictly comparable figure. Without llama.cpp installed the
+script prints the fluxcore side and says how to enable the comparison —
+it does not invent the other side.
+
 ## OpenAI-compatible API
 
 ```sh
@@ -735,6 +760,9 @@ but has not been run against a real Qwen2-MoE GGUF yet.
       temperature > 0 (exact target distribution; prompt-lookup is
       the point-mass-q case, draft model uses its own q under the
       same temperature/top-k/top-p)
+- [x] Built-in `fluxcore bench` (warmup + repeats, median, `--json`) +
+      `fluxcore doctor` + `bench/compare.sh` one-command llama.cpp
+      comparison (v0.3.0); version single-sourced from CMake
 - [ ] Grammar-constrained sampling, Anthropic API
 
 ## License

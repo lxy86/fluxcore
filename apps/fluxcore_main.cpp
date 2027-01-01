@@ -1,5 +1,7 @@
-// fluxcore CLI: run / serve / info
+// fluxcore CLI: run / serve / info / bench / doctor / pull / list / repack
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -8,6 +10,7 @@
 #include <vector>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 #ifdef _OPENMP
 #ifdef _OPENMP
@@ -38,6 +41,11 @@ static void usage() {
       "                            [--expert-cache-mb MB] [--expert-strict] [--prefetch K]\n"
       "                            [--speculative] [--draft-len K] [--spec-ngram N] [--draft model.gguf]\n"
       "  fluxcore info <model.gguf>\n"
+      "  fluxcore bench <model> [--repeats N] [--max-tokens N] [-p \"prompt\"]\n"
+      "                            [--threads N] [--raw] [--json]\n"
+      "                            one-command prefill/decode benchmark\n"
+      "                            (1 warmup + N greedy repeats, median reported)\n"
+      "  fluxcore doctor           version / kernel dispatch / machine report\n"
       "  fluxcore pull <name>       download a registry model (see list)\n"
       "  fluxcore list              registry + locally downloaded models\n"
       "  fluxcore --version\n\n"
@@ -58,7 +66,13 @@ static bool arg_flag(int argc, char** argv, const char* name) {
 }
 
 
-static const char* kVersion = "0.1.0";
+// Single source of truth: CMakeLists.txt project(VERSION ...), passed
+// in as FLUXCORE_VERSION. The fallback only covers ad-hoc compiles
+// outside CMake; it must never silently claim a release number.
+#ifndef FLUXCORE_VERSION
+#define FLUXCORE_VERSION "dev"
+#endif
+static const char* kVersion = FLUXCORE_VERSION;
 
 static std::string model_dir() {
   const char* home = std::getenv("FLUXCORE_HOME");
@@ -170,12 +184,85 @@ static int cmd_pull(const std::string& name) {
   return 0;
 }
 
+// Machine / build report for bug reports and "is my install sane?"
+// checks. No model needed; everything here is detected, not assumed.
+static int cmd_doctor() {
+  struct utsname un {};
+  uname(&un);
+  long cores = sysconf(_SC_NPROCESSORS_ONLN);
+  long pages = sysconf(_SC_PHYS_PAGES);
+  long page_size = sysconf(_SC_PAGESIZE);
+  double ram_gib = (pages > 0 && page_size > 0)
+                       ? (double)pages * (double)page_size / 1073741824.0
+                       : 0;
+  std::cout << "fluxcore doctor\n"
+            << "  version:         " << kVersion << "\n"
+            << "  os/arch:         " << un.sysname << " " << un.machine
+            << " (" << un.release << ")\n"
+            << "  kernel dispatch: " << kernel_name(best_kernel()) << "\n";
+#ifdef _OPENMP
+  const char* omp_env = std::getenv("OMP_NUM_THREADS");
+  std::cout << "  openmp:          yes (default threads 2"
+            << (omp_env ? std::string(", OMP_NUM_THREADS=") + omp_env
+                        : std::string(", OMP_NUM_THREADS unset"))
+            << "; override with --threads N)\n";
+#else
+  std::cout << "  openmp:          no (single-threaded build)\n";
+#endif
+  std::cout << "  cpu cores online: " << cores << "\n";
+  if (ram_gib > 0) std::cout << "  ram total:       " << ram_gib << " GiB\n";
+  std::string dir = model_dir();
+  int local = 0;
+  for (const std::string& d : {dir, std::string("models")}) {
+    DIR* dp = opendir(d.c_str());
+    if (!dp) continue;
+    while (auto* e = readdir(dp)) {
+      std::string n = e->d_name;
+      if (n.size() > 5 && n.substr(n.size() - 5) == ".gguf") ++local;
+    }
+    closedir(dp);
+  }
+  std::cout << "  model dir:       " << dir << " (" << local
+            << " .gguf file(s) in model dir + ./models)\n"
+            << "  registry models:";
+  for (auto& m : model_registry()) {
+    bool have = file_size(dir + "/" + m.file) == m.size ||
+                file_size(std::string("models/") + m.file) == m.size;
+    std::cout << " " << m.name << (have ? "[downloaded]" : "");
+  }
+  std::cout << "\n  try: fluxcore pull qwen2.5-0.5b && "
+               "fluxcore bench qwen2.5-0.5b\n";
+  return 0;
+}
+
+static double median_of(std::vector<double> v) {
+  if (v.empty()) return 0;
+  std::sort(v.begin(), v.end());
+  size_t n = v.size();
+  return n % 2 ? v[n / 2] : 0.5 * (v[n / 2 - 1] + v[n / 2]);
+}
+static std::string json_escape(const std::string& s) {
+  std::string out;
+  for (char c : s) {
+    if (c == '"' || c == '\\') out += '\\';
+    if ((unsigned char)c >= 0x20) out += c;
+  }
+  return out;
+}
+
 int main(int argc, char** argv) {
   if (argc >= 2 && (std::strcmp(argv[1], "--version") == 0 ||
                     std::strcmp(argv[1], "version") == 0)) {
     std::cout << "fluxcore " << kVersion << "\n";
     return 0;
   }
+  if (argc >= 2 && (std::strcmp(argv[1], "--help") == 0 ||
+                    std::strcmp(argv[1], "-h") == 0 ||
+                    std::strcmp(argv[1], "help") == 0)) {
+    usage();
+    return 0;
+  }
+  if (argc >= 2 && std::strcmp(argv[1], "doctor") == 0) return cmd_doctor();
   if (argc >= 2 && std::strcmp(argv[1], "list") == 0) return cmd_list();
   if (argc >= 3 && std::strcmp(argv[1], "pull") == 0) return cmd_pull(argv[2]);
   if (argc < 3) { usage(); return argc < 2 ? 0 : 1; }
@@ -322,6 +409,113 @@ int main(int argc, char** argv) {
   bool speculative = arg_flag(argc, argv, "--speculative") || have_draft;
   int draft_len = std::stoi(arg_val(argc, argv, "--draft-len", "4"));
 
+  if (cmd == "bench") {
+    // One-command, reproducible prefill/decode benchmark, built into
+    // the shipped binary (the source-only fluxcore-bench microbench
+    // is not in the prebuilt tarballs). Fixed default prompt, greedy
+    // decoding, one warmup run excluded (page-in / repack), then
+    // --repeats measured runs; median is the headline number.
+    int repeats = std::stoi(arg_val(argc, argv, "--repeats", "3"));
+    int max_tokens = std::stoi(arg_val(argc, argv, "--max-tokens", "64"));
+    if (repeats < 1 || repeats > 100 || max_tokens < 1) {
+      std::cerr << "error: --repeats must be 1..100 and --max-tokens >= 1\n";
+      return 1;
+    }
+    std::string prompt = arg_val(argc, argv, "-p", "");
+    if (prompt.empty()) prompt = arg_val(argc, argv, "--prompt", "");
+    if (prompt.empty())
+      prompt = "Write a short paragraph about the history of the steam engine.";
+    bool json = arg_flag(argc, argv, "--json");
+    bool raw = arg_flag(argc, argv, "--raw");
+    std::string full = raw ? prompt
+                           : build_chat_prompt(c.arch, {{"user", prompt}});
+    auto ids = model.tokenizer().encode(full);
+    GenParams p;
+    p.max_tokens = max_tokens;
+    p.temperature = 0;  // greedy: identical work every repeat
+    p.batched_prefill = !arg_flag(argc, argv, "--no-batch-prefill");
+    for (const char* stop :
+         {"<|im_end|>", "<|eot_id|>", "<|eot|>", "<|end_of_text|>"}) {
+      auto sids = model.tokenizer().encode(stop, false);
+      if (sids.size() == 1) p.stop_ids.push_back(sids[0]);
+    }
+    int threads_eff = 1;
+#ifdef _OPENMP
+    threads_eff = omp_get_max_threads();
+#endif
+    GenParams warm = p;
+    warm.max_tokens = std::min(8, max_tokens);
+    model.generate(ids, warm, nullptr);  // warmup, excluded
+    std::vector<double> pre, dec;
+    std::vector<int> gen;
+    for (int i = 0; i < repeats; ++i) {
+      GenResult r = model.generate(ids, p, nullptr);
+      pre.push_back(r.prefill_s > 0 ? (double)ids.size() / r.prefill_s : 0);
+      dec.push_back(r.decode_s > 0
+                        ? (double)r.output_ids.size() / r.decode_s
+                        : 0);
+      gen.push_back((int)r.output_ids.size());
+    }
+    double pre_med = median_of(pre), dec_med = median_of(dec);
+    auto mm = [](const std::vector<double>& v) {
+      return std::pair<double, double>(
+          *std::min_element(v.begin(), v.end()),
+          *std::max_element(v.begin(), v.end()));
+    };
+    auto pre_mm = mm(pre), dec_mm = mm(dec);
+    long long fsize = file_size(path);
+    if (json) {
+      std::cout << "{\"fluxcore_version\":\"" << kVersion
+                << "\",\"model\":\"" << json_escape(model.name())
+                << "\",\"model_file\":\"" << json_escape(path)
+                << "\",\"arch\":\"" << json_escape(c.arch)
+                << "\",\"kernel\":\"" << kernel_name(best_kernel())
+                << "\",\"threads\":" << threads_eff
+                << ",\"prompt_tokens\":" << ids.size()
+                << ",\"max_tokens\":" << max_tokens
+                << ",\"repeats\":" << repeats
+                << ",\"warmup_runs\":1"
+                << ",\"load_s\":" << load_s
+                << ",\"prefill_tok_s_median\":" << pre_med
+                << ",\"decode_tok_s_median\":" << dec_med
+                << ",\"prefill_tok_s_min\":" << pre_mm.first
+                << ",\"prefill_tok_s_max\":" << pre_mm.second
+                << ",\"decode_tok_s_min\":" << dec_mm.first
+                << ",\"decode_tok_s_max\":" << dec_mm.second
+                << ",\"generated_tokens\":[";
+      for (size_t i = 0; i < gen.size(); ++i)
+        std::cout << (i ? "," : "") << gen[i];
+      std::cout << "]}\n";
+      return 0;
+    }
+    std::cout << "fluxcore bench " << kVersion << " — " << model.name()
+              << " (" << c.arch << ", kernel " << kernel_name(best_kernel())
+              << ", threads " << threads_eff << ")\n"
+              << "model file: " << path;
+    if (fsize > 0) std::cout << " (" << fsize / 1073741824.0 << " GiB)";
+    std::cout << ", load " << load_s << " s (excluded below)\n"
+              << "prompt: " << ids.size() << " tok ("
+              << (raw ? "raw" : "chat template") << "), decode up to "
+              << max_tokens << " tok, greedy, 1 warmup + " << repeats
+              << " repeats\n";
+    for (int i = 0; i < repeats; ++i)
+      std::cout << "  run " << (i + 1) << ": prefill " << pre[i]
+                << " tok/s, decode " << dec[i] << " tok/s (" << gen[i]
+                << " tok generated)\n";
+    std::cout << "median: prefill " << pre_med << " tok/s ("
+              << pre_mm.first << "-" << pre_mm.second << "), decode "
+              << dec_med << " tok/s (" << dec_mm.first << "-"
+              << dec_mm.second << ")\n";
+    if (gen[0] < max_tokens)
+      std::cout << "note: generation stopped at " << gen[0]
+                << " tok (EOS/stop token) before --max-tokens "
+                << max_tokens << "\n";
+    std::cout << "note: warm page cache after warmup; the first run "
+                 "after pull can be disk-bound. Compare engines on the "
+                 "same model file, threads and token counts "
+                 "(bench/compare.sh).\n";
+    return 0;
+  }
   if (cmd == "serve") {
     std::string host = arg_val(argc, argv, "--host", "127.0.0.1");
     int port = std::stoi(arg_val(argc, argv, "--port", "8080"));

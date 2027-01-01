@@ -358,6 +358,30 @@ token-by-token reference path（output bit-identical，慢约 10×）。
 加上 shared vCPU 会惩罚更多 thread）——可用 `--threads N` 或
 `OMP_NUM_THREADS` override。
 
+## 在你的机器上跑基准 / 检查安装（v0.3.0）
+
+`fluxcore bench` 内置于发布的 binary 中（预构建 tarball 里从来没有
+source-only 的 `fluxcore-bench` 微基准），任何安装都能一条命令复现
+prefill/decode 数字：
+
+```sh
+fluxcore doctor                 # 版本、kernel dispatch、核数/内存、model dir
+fluxcore bench qwen2.5-0.5b     # 1 次 warmup + 3 次 greedy 重复，报告中位数
+fluxcore bench qwen2.5-0.5b --repeats 5 --max-tokens 128 --threads 4 --json
+bench/compare.sh models/qwen2.5-0.5b-instruct-q8_0.gguf 64 3   # + llama.cpp 一侧
+```
+
+方法学明说：固定默认 prompt（除非 `--raw`，否则走 chat template）、
+greedy decoding 使每次重复做完全相同的工作、1 次 warmup 不计
+（page-in/repack）、load 时间单独报告且不计入、报告中位数与
+min–max 区间。这是 warm page cache 的数字；`pull` 后第一次运行
+可能受磁盘限制。`bench/compare.sh` 在找到 `llama-bench` 时
+（`$LLAMA_BENCH`、PATH 或 `/tmp/llama.cpp/build/bin`）会用同一
+GGUF/线程数/decode 长度再跑一侧；llama-bench 的 prefill 用的是
+同 token 数的合成 token、不是同一 prompt 文本，所以 decode 才是
+严格可比的数字。没装 llama.cpp 时脚本只打印 fluxcore 一侧并说明
+如何启用对比——不会编造另一侧。
+
 ## OpenAI-compatible API
 
 ```sh
@@ -726,6 +750,9 @@ Qwen3-30B-A3B 两节是真实模型的对应部分。Qwen2-MoE
       temperature > 0 时工作（精确的 target 分布；prompt-lookup 是
       point-mass-q 情形，draft model 在同一
       temperature/top-k/top-p 下使用自己的 q）
+- [x] 内置 `fluxcore bench`（warmup + 重复、中位数、`--json`）+
+      `fluxcore doctor` + `bench/compare.sh` 一条命令对比 llama.cpp
+      （v0.3.0）；版本号由 CMake 单源管理
 - [ ] Grammar-constrained sampling、Anthropic API
 
 ## 许可证

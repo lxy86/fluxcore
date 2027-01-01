@@ -13,8 +13,18 @@ for cfg in "--no-repack" "" "--repack-experts-mb 2048"; do
       --temp 0 --expert-cache-mb 512 --threads 2 $cfg 2>&1 >/dev/null | grep fluxcore
   done
 done
-for i in 1 2 3; do
-  echo "== llama.cpp run $i"
-  /tmp/llama.cpp/build/bin/llama-cli -m "$MODEL" -p "$PROMPT" -n "$TOKENS" \
-    --temp 0 -t 2 --no-warmup -no-cnv 2>&1 >/dev/null | grep -E "eval time|prompt eval"
-done
+# llama-cli via $LLAMA_CLI, PATH, or the historical /tmp build dir;
+# skip cleanly (instead of erroring per run) when it is not installed.
+LLAMA_CLI=${LLAMA_CLI:-$(command -v llama-cli || true)}
+if [ -z "$LLAMA_CLI" ] && [ -x /tmp/llama.cpp/build/bin/llama-cli ]; then
+  LLAMA_CLI=/tmp/llama.cpp/build/bin/llama-cli
+fi
+if [ -z "$LLAMA_CLI" ]; then
+  echo "== llama.cpp: skipped (llama-cli not found; set LLAMA_CLI=/path/to/llama-cli)"
+else
+  for i in 1 2 3; do
+    echo "== llama.cpp run $i"
+    "$LLAMA_CLI" -m "$MODEL" -p "$PROMPT" -n "$TOKENS" \
+      --temp 0 -t 2 --no-warmup -no-cnv 2>&1 >/dev/null | grep -E "eval time|prompt eval"
+  done
+fi
